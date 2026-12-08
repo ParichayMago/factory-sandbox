@@ -59,13 +59,24 @@ void grid_clear_belts(Grid *grid)
     }
 }
 
-static void fill_if_empty(Grid *grid, int col, int row, Tile tile)
+/* What is done to each cell a segment passes through, which may be outside
+   the grid. Returns whether it changed the cell. */
+typedef bool SegmentStep(Grid *grid, int col, int row, Tile tile);
+
+static bool fill_if_empty(Grid *grid, int col, int row, Tile tile)
 {
-    if (grid_contains(grid, col, row) && grid_get(grid, col, row).kind == TILE_EMPTY)
-        grid_set(grid, col, row, tile);
+    return grid_contains(grid, col, row) && grid_get(grid, col, row).kind == TILE_EMPTY &&
+           grid_set(grid, col, row, tile);
 }
 
-void grid_fill_segment(Grid *grid, double x0, double y0, double x1, double y1, Tile tile)
+static bool clear_if_belt(Grid *grid, int col, int row, Tile tile)
+{
+    return grid_get(grid, col, row).kind == TILE_BELT && grid_set(grid, col, row, (Tile){.kind = TILE_EMPTY});
+}
+
+/* Takes a step on every cell the segment passes through, in order. Returns
+   whether any of them changed its cell. */
+static bool along_segment(Grid *grid, double x0, double y0, double x1, double y1, SegmentStep *step, Tile tile)
 {
     int col = (int)floor(x0);
     int row = (int)floor(y0);
@@ -82,7 +93,7 @@ void grid_fill_segment(Grid *grid, double x0, double y0, double x1, double y1, T
     double next_col = col_steps ? ((dx > 0 ? col + 1 : col) - x0) / dx : INFINITY;
     double next_row = row_steps ? ((dy > 0 ? row + 1 : row) - y0) / dy : INFINITY;
 
-    fill_if_empty(grid, col, row, tile);
+    bool changed = step(grid, col, row, tile);
     /* Counting the steps down, rather than comparing against the end cell,
        guarantees this ends there even if rounding reorders two crossings. */
     while (col_steps > 0 || row_steps > 0) {
@@ -95,8 +106,20 @@ void grid_fill_segment(Grid *grid, double x0, double y0, double x1, double y1, T
             row_steps--;
             next_row += 1 / fabs(dy);
         }
-        fill_if_empty(grid, col, row, tile);
+        if (step(grid, col, row, tile))
+            changed = true;
     }
+    return changed;
+}
+
+void grid_fill_segment(Grid *grid, double x0, double y0, double x1, double y1, Tile tile)
+{
+    along_segment(grid, x0, y0, x1, y1, fill_if_empty, tile);
+}
+
+bool grid_clear_segment(Grid *grid, double x0, double y0, double x1, double y1)
+{
+    return along_segment(grid, x0, y0, x1, y1, clear_if_belt, (Tile){.kind = TILE_EMPTY});
 }
 
 bool grid_rotate_belt(Grid *grid, int col, int row)

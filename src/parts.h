@@ -10,6 +10,11 @@
 typedef struct {
     int col;
     int row;
+    /* How far across and down from the cell it is on is the cell it last
+       stepped from. Both are 0 for a part that has not stepped since it was
+       fed in, or since it was moved off a cleared belt. */
+    int back_col;
+    int back_row;
 } Part;
 
 /* The parts on a grid, oldest first. No two are ever on the same cell, so room
@@ -28,6 +33,16 @@ typedef struct {
 /* Takes every part off the grid. A part that is on a bin counts as binned, as
    it would at its next step; the others go uncounted. */
 void parts_clear(Parts *parts, const Grid *grid);
+
+/* Moves every part that is on an empty cell, as when the belt under it has
+   been cleared, onto a belt that has no part on it, the oldest first. A part
+   goes back to the belt it last stepped from, if that is still a belt and
+   free, rather than on past the gap. Failing that it goes to the nearest:
+   nearest is in a straight line from cell to cell, and of belts equally near
+   it is the one in the higher row, then the one further left. A part for
+   which no belt is free goes off the grid, uncounted. The other parts stay as
+   they are. Returns whether any part was moved or taken off. */
+bool parts_move_stranded(Parts *parts, const Grid *grid);
 
 /* Feeds parts in: puts a new part on every source that has a route, which is
    to say a belt beside it from which the belts as they are would carry a part

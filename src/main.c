@@ -39,6 +39,15 @@ typedef struct {
     bool dragging;
     double drag_x;
     double drag_y;
+    /* While the secondary button is held: whether the pointer has left the
+       cell the button went down on, which makes it a drag, clearing belts,
+       rather than a click, turning one. And the point the button went down
+       at, until it is a drag, and from then the point belts have been cleared
+       up to. */
+    bool clearing;
+    bool clearing_dragged;
+    double clear_x;
+    double clear_y;
     /* The banner across the bottom of the grid that says why a reload failed,
        and the label in it. Hidden while there is nothing to say. */
     GtkWidget *notice;
@@ -80,35 +89,49 @@ static bool hovered_cell(GtkWidget *area, const App *app, int *col, int *row)
     return app->pointer_inside && cell_at(area, app->grid, app->pointer_x, app->pointer_y, col, row);
 }
 
-static void draw_belt(cairo_t *cr, double x, double y, Direction direction)
+/* Half the side of a cell's visible area, which starts one pixel in from the
+   grid lines. */
+#define CELL_HALF ((CELL_SIZE - 1) / 2)
+
+/* Until the matching cairo_restore, what is drawn as for a belt running right,
+   about the origin, comes out in the middle of the cell at (x, y), turned the
+   way the direction points. */
+static void save_and_turn(cairo_t *cr, double x, double y, Direction direction)
 {
-    cairo_set_source_rgb(cr, 0.36, 0.40, 0.46);
-    cairo_rectangle(cr, x, y, CELL_SIZE, CELL_SIZE);
-    cairo_fill(cr);
-
-    /* The rest is drawn as a belt running right, then turned about the centre
-       of the cell's visible area, which starts one pixel in from the grid lines. */
-    double half = (CELL_SIZE - 1) / 2;
     cairo_save(cr);
-    cairo_translate(cr, x + 1 + half, y + 1 + half);
+    cairo_translate(cr, x + 1 + CELL_HALF, y + 1 + CELL_HALF);
     cairo_rotate(cr, direction * G_PI / 2);
+}
 
-    /* Rails along both sides. */
-    cairo_set_source_rgb(cr, 0.25, 0.28, 0.33);
-    cairo_rectangle(cr, -half, -half, 2 * half, 4);
-    cairo_rectangle(cr, -half, half - 4, 2 * half, 4);
-    cairo_fill(cr);
-
-    /* Arrow: a shaft, then a head. */
-    cairo_set_source_rgb(cr, 0.88, 0.91, 0.95);
+/* A belt's arrow in the current colour: a shaft, then a head. */
+static void fill_arrow(cairo_t *cr, double x, double y, Direction direction)
+{
+    save_and_turn(cr, x, y, direction);
     cairo_rectangle(cr, -10.5, -2.5, 13.5, 5);
     cairo_move_to(cr, 2, -9);
     cairo_line_to(cr, 12, 0);
     cairo_line_to(cr, 2, 9);
     cairo_close_path(cr);
     cairo_fill(cr);
-
     cairo_restore(cr);
+}
+
+static void draw_belt(cairo_t *cr, double x, double y, Direction direction)
+{
+    cairo_set_source_rgb(cr, 0.36, 0.40, 0.46);
+    cairo_rectangle(cr, x, y, CELL_SIZE, CELL_SIZE);
+    cairo_fill(cr);
+
+    /* Rails along both sides. */
+    save_and_turn(cr, x, y, direction);
+    cairo_set_source_rgb(cr, 0.25, 0.28, 0.33);
+    cairo_rectangle(cr, -CELL_HALF, -CELL_HALF, 2 * CELL_HALF, 4);
+    cairo_rectangle(cr, -CELL_HALF, CELL_HALF - 4, 2 * CELL_HALF, 4);
+    cairo_fill(cr);
+    cairo_restore(cr);
+
+    cairo_set_source_rgb(cr, 0.88, 0.91, 0.95);
+    fill_arrow(cr, x, y, direction);
 }
 
 /* Selects the font for the names on sources and bins. Both get the one size,
@@ -180,9 +203,11 @@ static void draw_grid_lines(cairo_t *cr, const Grid *grid)
 }
 
 /* A part on a cell: a crate in the middle of it, in a colour nothing else on
-   the grid has. It fills a belt from rail to rail, hiding the arrow, and
-   stays inside the hover outline. */
-static void draw_part(cairo_t *cr, double x, double y)
+   the grid has. It fills a belt from rail to rail and stays inside the hover
+   outline. A belt's arrow would be hidden under it, so the crate carries the
+   arrow of the belt it is on, in the colour of its own outline: which way a
+   belt points shows, and shows turning, while a part is on it. */
+static void draw_part(cairo_t *cr, double x, double y, Tile under)
 {
     const double side = 27;
     const double corner = 5;
@@ -201,6 +226,9 @@ static void draw_part(cairo_t *cr, double x, double y)
     cairo_set_source_rgb(cr, 0.07, 0.27, 0.12);
     cairo_set_line_width(cr, 2);
     cairo_stroke(cr);
+
+    if (under.kind == TILE_BELT)
+        fill_arrow(cr, x, y, under.direction);
 }
 
 /* Sits just inside the cell's grid lines. */
@@ -229,8 +257,10 @@ static gboolean on_draw(GtkWidget *area, cairo_t *cr, gpointer user_data)
     }
     draw_grid_lines(cr, grid);
 
-    for (int i = 0; i < app->parts.count; i++)
-        draw_part(cr, app->parts.items[i].col * CELL_SIZE, app->parts.items[i].row * CELL_SIZE);
+    for (int i = 0; i < app->parts.count; i++) {
+        Part part = app->parts.items[i];
+        draw_part(cr, part.col * CELL_SIZE, part.row * CELL_SIZE, grid_get(grid, part.col, part.row));
+    }
 
     int col, row;
     if (hovered_cell(area, app, &col, &row))
@@ -256,6 +286,33 @@ static void lay_belts(GtkWidget *area, App *app, double x, double y)
     gtk_widget_queue_draw(area);
 }
 
+/* Follows the pointer to (x, y) with the secondary button held. Nothing
+   happens while it stays on the cell the button went down on. Once it is off
+   that cell it is a drag for good, and every belt between where the drag had
+   reached and (x, y) is cleared, the one it began on included. As when laying
+   belts, the whole stretch is gone over, not just the cell the pointer is
+   over now. */
+static void clear_belts(GtkWidget *area, App *app, double x, double y)
+{
+    double origin_x, origin_y;
+    grid_origin(area, app->grid, &origin_x, &origin_y);
+
+    double from_x = (app->clear_x - origin_x) / CELL_SIZE, from_y = (app->clear_y - origin_y) / CELL_SIZE;
+    double to_x = (x - origin_x) / CELL_SIZE, to_y = (y - origin_y) / CELL_SIZE;
+    if (!app->clearing_dragged && floor(from_x) == floor(to_x) && floor(from_y) == floor(to_y))
+        return;
+
+    app->clearing_dragged = true;
+    app->clear_x = x;
+    app->clear_y = y;
+    if (grid_clear_segment(app->grid, from_x, from_y, to_x, to_y)) {
+        /* The parts on those belts are kept: each moves to the nearest belt
+           still standing, and may move again as the drag clears that one. */
+        parts_move_stranded(&app->parts, app->grid);
+        gtk_widget_queue_draw(area);
+    }
+}
+
 static gboolean on_button_press(GtkWidget *area, GdkEventButton *event, gpointer user_data)
 {
     App *app = user_data;
@@ -273,9 +330,12 @@ static gboolean on_button_press(GtkWidget *area, GdkEventButton *event, gpointer
     }
 
     if (event->button == GDK_BUTTON_SECONDARY) {
-        int col, row;
-        if (cell_at(area, app->grid, event->x, event->y, &col, &row) && grid_rotate_belt(app->grid, col, row))
-            gtk_widget_queue_draw(area);
+        /* What this does waits for the pointer to leave the cell or the
+           button to come up, so that a drag turns no belt. */
+        app->clearing = true;
+        app->clearing_dragged = false;
+        app->clear_x = event->x;
+        app->clear_y = event->y;
         return GDK_EVENT_STOP;
     }
 
@@ -286,11 +346,26 @@ static gboolean on_button_release(GtkWidget *area, GdkEventButton *event, gpoint
 {
     App *app = user_data;
 
-    if (event->button != GDK_BUTTON_PRIMARY)
-        return GDK_EVENT_PROPAGATE;
+    if (event->button == GDK_BUTTON_PRIMARY) {
+        app->dragging = false;
+        return GDK_EVENT_STOP;
+    }
 
-    app->dragging = false;
-    return GDK_EVENT_STOP;
+    if (event->button == GDK_BUTTON_SECONDARY) {
+        if (app->clearing) {
+            /* Up on the cell it went down on, having never left it, the
+               button has clicked that cell, which turns a belt there. */
+            int col, row;
+            clear_belts(area, app, event->x, event->y);
+            if (!app->clearing_dragged && cell_at(area, app->grid, event->x, event->y, &col, &row) &&
+                grid_rotate_belt(app->grid, col, row))
+                gtk_widget_queue_draw(area);
+        }
+        app->clearing = false;
+        return GDK_EVENT_STOP;
+    }
+
+    return GDK_EVENT_PROPAGATE;
 }
 
 /* Records the pointer position, redrawing only when the hovered cell changes. */
@@ -316,14 +391,24 @@ static gboolean on_pointer_moved(GtkWidget *area, GdkEvent *event, gpointer user
     if (!gdk_event_get_coords(event, &x, &y))
         return GDK_EVENT_PROPAGATE;
 
+    /* A release can go missing, for example if another window takes the
+       pointer mid-drag, so trust the button state over our own flags. */
+    GdkModifierType state = 0;
+    if (!gdk_event_get_state(event, &state))
+        state = 0;
+
     if (app->dragging) {
-        /* The release can go missing, for example if another window takes the
-           pointer mid-drag, so trust the button state over our own flag. */
-        GdkModifierType state = 0;
-        if (gdk_event_get_state(event, &state) && (state & GDK_BUTTON1_MASK))
+        if (state & GDK_BUTTON1_MASK)
             lay_belts(area, app, x, y);
         else
             app->dragging = false;
+    }
+
+    if (app->clearing) {
+        if (state & GDK_BUTTON3_MASK)
+            clear_belts(area, app, x, y);
+        else
+            app->clearing = false;
     }
 
     set_pointer(area, app, true, x, y);

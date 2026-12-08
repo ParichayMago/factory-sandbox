@@ -234,6 +234,92 @@ static void test_sources_and_bins_are_not_laid_over_or_turned(void)
     grid_free(grid);
 }
 
+static void test_clearing_a_segment_empties_the_belts_it_passes_through(void)
+{
+    Grid *grid = grid_new(5, 4);
+    for (int row = 0; row < 4; row++)
+        grid_fill_segment(grid, 0.5, row + 0.5, 4.5, row + 0.5, row == 1 ? BELT_UP : BELT_RIGHT);
+
+    /* Along a row and round a corner, as a drag goes: only the cells passed
+       through, with no diagonal gaps, and the belts left keep their direction. */
+    assert(grid_clear_segment(grid, 1.5, 1.5, 3.5, 1.5));
+    assert(grid_clear_segment(grid, 3.5, 1.5, 4.2, 3.9));
+    assert_belts(grid, (const char *[]){
+        "BBBBB",
+        "B...B",
+        "BBB.B",
+        "BBB..",
+    });
+    for (int row = 0; row < 4; row++)
+        for (int col = 0; col < 5; col++)
+            if (grid_get(grid, col, row).kind == TILE_BELT)
+                assert(grid_get(grid, col, row).direction == (row == 1 ? DIR_UP : DIR_RIGHT));
+
+    /* Nothing of a cleared belt lingers: the cell takes a new belt as given. */
+    grid_fill_segment(grid, 2.5, 1.5, 2.5, 1.5, BELT_RIGHT);
+    assert(grid_get(grid, 2, 1).kind == TILE_BELT);
+    assert(grid_get(grid, 2, 1).direction == DIR_RIGHT);
+    grid_free(grid);
+}
+
+static void test_clearing_a_segment_within_one_cell_empties_that_cell(void)
+{
+    Grid *grid = grid_new(5, 4);
+    grid_fill_segment(grid, 0.5, 2.5, 4.5, 2.5, BELT_RIGHT);
+
+    assert(grid_clear_segment(grid, 2.2, 2.3, 2.8, 2.7));
+    assert_belts(grid, (const char *[]){
+        ".....",
+        ".....",
+        "BB.BB",
+        ".....",
+    });
+    grid_free(grid);
+}
+
+static void test_clearing_a_segment_that_passes_no_belt_does_nothing(void)
+{
+    Grid *grid = grid_new(5, 4);
+    grid_fill_segment(grid, 0.5, 2.5, 4.5, 2.5, BELT_RIGHT);
+
+    assert(!grid_clear_segment(grid, 0.5, 1.5, 4.5, 1.5));
+    /* Outside the grid, where there is nothing to clear. */
+    assert(!grid_clear_segment(grid, -3.5, 4.5, 8.5, 4.5));
+    assert(!grid_clear_segment(grid, 5.5, -2.5, 5.5, 6.5));
+    assert_belts(grid, (const char *[]){
+        ".....",
+        ".....",
+        "BBBBB",
+        ".....",
+    });
+
+    /* A segment that starts and ends outside clears what it crosses inside. */
+    assert(grid_clear_segment(grid, 1.5, -1.5, 1.5, 5.5));
+    assert_belts(grid, (const char *[]){
+        ".....",
+        ".....",
+        "B.BBB",
+        ".....",
+    });
+    grid_free(grid);
+}
+
+static void test_clearing_a_segment_keeps_sources_and_bins(void)
+{
+    Grid *grid = grid_new(5, 4);
+    assert(grid_set(grid, 0, 2, SOURCE));
+    assert(grid_set(grid, 4, 2, BIN));
+    grid_fill_segment(grid, 1.5, 2.5, 3.5, 2.5, BELT_RIGHT);
+
+    assert(grid_clear_segment(grid, 0.5, 2.5, 4.5, 2.5));
+    assert(!grid_clear_segment(grid, 0.5, 2.5, 4.5, 2.5));
+
+    const TileKind row[] = {TILE_SOURCE, TILE_EMPTY, TILE_EMPTY, TILE_EMPTY, TILE_BIN};
+    for (int col = 0; col < 5; col++)
+        assert(grid_get(grid, col, 2).kind == row[col]);
+    grid_free(grid);
+}
+
 static void test_clearing_belts_empties_their_cells(void)
 {
     Grid *grid = grid_new(5, 4);
@@ -290,6 +376,10 @@ int main(void)
     test_rotating_a_belt_turns_it_clockwise_and_comes_back_round();
     test_rotating_where_there_is_no_belt_does_nothing();
     test_sources_and_bins_are_not_laid_over_or_turned();
+    test_clearing_a_segment_empties_the_belts_it_passes_through();
+    test_clearing_a_segment_within_one_cell_empties_that_cell();
+    test_clearing_a_segment_that_passes_no_belt_does_nothing();
+    test_clearing_a_segment_keeps_sources_and_bins();
     test_clearing_belts_empties_their_cells();
     test_clearing_belts_keeps_sources_and_bins();
     puts("grid_test: ok");

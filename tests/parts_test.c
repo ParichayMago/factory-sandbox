@@ -41,7 +41,16 @@ static Grid *grid_of(const char *picture)
 static void put_part(Parts *parts, int col, int row)
 {
     assert(parts->count < parts->room);
-    parts->items[parts->count++] = (Part){col, row};
+    parts->items[parts->count++] = (Part){.col = col, .row = row};
+}
+
+static bool any_part_on(const Parts *parts, int col, int row)
+{
+    for (int i = 0; i < parts->count; i++) {
+        if (parts->items[i].col == col && parts->items[i].row == row)
+            return true;
+    }
+    return false;
 }
 
 /* Checks where the parts are against a picture of the grid: a digit on every
@@ -424,6 +433,225 @@ static void test_clearing_takes_every_part_off(void)
     grid_free(grid);
 }
 
+/* Clears the belts a picture marks with 'x', moves the stranded parts, and
+   checks where the parts then are. Both pictures are of the whole grid. */
+static void clear_and_move(Grid *grid, Parts *parts, const char *cleared, const char *picture)
+{
+    assert((int)strlen(cleared) == (grid->cols + 1) * grid->rows);
+    bool any = false;
+    for (int row = 0; row < grid->rows; row++) {
+        for (int col = 0; col < grid->cols; col++) {
+            if (cleared[row * (grid->cols + 1) + col] != 'x')
+                continue;
+            assert(grid_clear_segment(grid, col + 0.5, row + 0.5, col + 0.5, row + 0.5));
+            any = any_part_on(parts, col, row) || any;
+        }
+    }
+    assert(parts_move_stranded(parts, grid) == any);
+    assert_parts(parts, grid, picture);
+}
+
+static void test_a_part_whose_belt_is_cleared_moves_to_the_nearest_belt(void)
+{
+    Grid *grid = grid_of(">>>>>\n"
+                         ">....\n"
+                         "<<<<<\n");
+    Line line;
+    line_init(&line);
+    put_part(&line.parts, 3, 0);
+
+    /* Along the row to the belt beside it, though there are others about. */
+    clear_and_move(grid, &line.parts, "..xx.\n.....\n.....\n", "....0\n.....\n.....\n");
+    /* Clearing a belt with no part on it moves nothing. */
+    clear_and_move(grid, &line.parts, ".x...\n.....\n.....\n", "....0\n.....\n.....\n");
+    /* Nearest is in a straight line: two rows down, not four cells along. */
+    clear_and_move(grid, &line.parts, "....x\n.....\n.....\n", ".....\n.....\n....0\n");
+    assert(line.parts.binned == 0);
+
+    /* It carries on from the belt it lands on. */
+    assert(parts_step(&line.parts, grid));
+    assert_parts(&line.parts, grid, ".....\n.....\n...0.\n");
+    grid_free(grid);
+}
+
+static void test_of_belts_equally_near_the_higher_then_the_further_left_gets_the_part(void)
+{
+    Grid *grid = grid_of(".>.\n"
+                         ">>>\n"
+                         ".>.\n");
+    Line line;
+    line_init(&line);
+    put_part(&line.parts, 1, 1);
+
+    clear_and_move(grid, &line.parts, "...\n.x.\n...\n", ".0.\n...\n...\n");
+    clear_and_move(grid, &line.parts, ".x.\n...\n...\n", "...\n0..\n...\n");
+    /* With those gone, the belt below is nearer than the one on the right. */
+    clear_and_move(grid, &line.parts, "...\nx..\n...\n", "...\n...\n.0.\n");
+    clear_and_move(grid, &line.parts, "...\n...\n.x.\n", "...\n..0\n...\n");
+    grid_free(grid);
+}
+
+static void test_a_stranded_part_goes_back_to_the_belt_it_stepped_from(void)
+{
+    /* Stepping left, then up: each time the belt past the gap is as near as
+       the one behind, and is the one that being higher or further left would
+       otherwise settle on. */
+    Grid *grid = grid_of("^<<<<\n"
+                         "^....\n"
+                         "^....\n");
+    Line line;
+    line_init(&line);
+    put_part(&line.parts, 3, 0);
+    assert(parts_step(&line.parts, grid));
+    assert_parts(&line.parts, grid, "..0..\n.....\n.....\n");
+    clear_and_move(grid, &line.parts, "..x..\n.....\n.....\n", "...0.\n.....\n.....\n");
+    grid_free(grid);
+
+    grid = grid_of("^<<<<\n"
+                   "^....\n"
+                   "^....\n");
+    line_init(&line);
+    put_part(&line.parts, 0, 2);
+    assert(parts_step(&line.parts, grid));
+    assert_parts(&line.parts, grid, ".....\n0....\n.....\n");
+    clear_and_move(grid, &line.parts, ".....\nx....\n.....\n", ".....\n.....\n0....\n");
+    assert(line.parts.binned == 0);
+
+    /* It goes on from there as the belts take it, once the gap is closed. */
+    assert_stuck(&line.parts, grid, ".....\n.....\n0....\n");
+    assert(grid_set(grid, 0, 1, (Tile){TILE_BELT, DIR_UP}));
+    assert(parts_step(&line.parts, grid));
+    assert_parts(&line.parts, grid, ".....\n0....\n.....\n");
+    grid_free(grid);
+}
+
+static void test_a_stranded_part_goes_to_the_nearest_belt_when_it_cannot_go_back(void)
+{
+    /* The belt it stepped from has a part on it. */
+    Grid *grid = grid_of("<<<<<\n");
+    Line line;
+    line_init(&line);
+    put_part(&line.parts, 2, 0);
+    put_part(&line.parts, 3, 0);
+    assert(parts_step(&line.parts, grid));
+    assert_parts(&line.parts, grid, ".01..\n");
+    clear_and_move(grid, &line.parts, ".x...\n", "0.1..\n");
+    grid_free(grid);
+
+    /* The belt it stepped from is cleared along with the one it is on. */
+    grid = grid_of(">>>>>\n");
+    line_init(&line);
+    put_part(&line.parts, 1, 0);
+    assert(parts_step(&line.parts, grid));
+    clear_and_move(grid, &line.parts, ".xx..\n", "...0.\n");
+    grid_free(grid);
+
+    /* It stepped from a source, which takes no part back. */
+    grid = grid_of("S>>B\n");
+    line_init(&line);
+    assert(parts_feed(&line.parts, grid));
+    assert(parts_step(&line.parts, grid));
+    assert_parts(&line.parts, grid, ".0..\n");
+    clear_and_move(grid, &line.parts, ".x..\n", "..0.\n");
+    grid_free(grid);
+}
+
+static void test_a_part_moved_off_a_cleared_belt_has_no_belt_to_go_back_to(void)
+{
+    Grid *grid = grid_of("<<<<<\n");
+    Line line;
+    line_init(&line);
+    put_part(&line.parts, 3, 0);
+    assert(parts_step(&line.parts, grid));
+    clear_and_move(grid, &line.parts, "..x..\n", "...0.\n");
+
+    /* Having been moved one cell right, it is not then moved another: with a
+       belt laid in the gap again, the belts on either side of it are equally
+       near, and it goes to the one on the left. */
+    assert(grid_set(grid, 2, 0, (Tile){TILE_BELT, DIR_LEFT}));
+    clear_and_move(grid, &line.parts, "...x.\n", "..0..\n");
+    grid_free(grid);
+}
+
+static void test_a_stranded_part_passes_over_belts_that_have_parts(void)
+{
+    Grid *grid = grid_of("S>>>>B\n");
+    Line line;
+    line_init(&line);
+    put_part(&line.parts, 3, 0);
+    put_part(&line.parts, 2, 0);
+    put_part(&line.parts, 4, 0);
+
+    /* The belts on either side are taken, so it goes to the next one along. */
+    clear_and_move(grid, &line.parts, "...x..\n", ".01.2.\n");
+    /* With every belt left taken, it goes rather than onto the source beside
+       it, which only ever feeds parts in. */
+    clear_and_move(grid, &line.parts, ".x....\n", "..0.1.\n");
+    assert(line.parts.binned == 0);
+    grid_free(grid);
+}
+
+static void test_stranded_parts_move_oldest_first_and_stay_in_order(void)
+{
+    Grid *grid = grid_of(">>>..>\n");
+    Line line;
+    line_init(&line);
+    put_part(&line.parts, 2, 0);
+    put_part(&line.parts, 1, 0);
+
+    /* The belt on the left is the nearest to both. The oldest has first pick
+       of it, though the other is nearer, which then has to go the long way. */
+    clear_and_move(grid, &line.parts, ".xx...\n", "0....1\n");
+    grid_free(grid);
+}
+
+static void test_a_stranded_part_with_no_free_belt_leaves_the_grid(void)
+{
+    Grid *grid = grid_of("S>>B\n");
+    Line line;
+    line_init(&line);
+    put_part(&line.parts, 3, 0);
+    put_part(&line.parts, 2, 0);
+    put_part(&line.parts, 1, 0);
+    put_part(&line.parts, 0, 0);
+
+    /* The only other belt has a part on it. The rest keep their order. */
+    clear_and_move(grid, &line.parts, "..x.\n", "21.0\n");
+    /* No belt is left at all. */
+    clear_and_move(grid, &line.parts, ".x..\n", "1..0\n");
+    assert(line.parts.binned == 0);
+    assert(!parts_move_stranded(&line.parts, grid));
+    grid_free(grid);
+}
+
+static void test_parts_queue_at_a_cleared_belt_and_go_on_once_it_is_back(void)
+{
+    Grid *grid = grid_of("S>>>B\n");
+    Line line;
+    line_init(&line);
+    put_part(&line.parts, 3, 0);
+    put_part(&line.parts, 2, 0);
+    put_part(&line.parts, 1, 0);
+    put_part(&line.parts, 0, 0);
+
+    /* The part past the gap finishes. Those short of it stay put, the source
+       holding on to its own, and no more are fed in. */
+    assert(grid_clear_segment(grid, 2.5, 0.5, 2.5, 0.5));
+    assert(parts_move_stranded(&line.parts, grid));
+    assert(parts_step(&line.parts, grid));
+    assert_parts(&line.parts, grid, "21..0\n");
+    assert(parts_step(&line.parts, grid));
+    assert(line.parts.binned == 1);
+    assert_stuck(&line.parts, grid, "10...\n");
+    assert(!parts_feed(&line.parts, grid));
+
+    assert(grid_set(grid, 2, 0, (Tile){TILE_BELT, DIR_RIGHT}));
+    assert(parts_step(&line.parts, grid));
+    assert_parts(&line.parts, grid, ".10..\n");
+    assert(parts_feed(&line.parts, grid));
+    grid_free(grid);
+}
+
 static void test_a_part_is_binned_when_the_bin_takes_it(void)
 {
     Grid *grid = grid_of("S>B\n");
@@ -636,6 +864,15 @@ int main(void)
     test_part_goes_the_way_its_belt_points_when_it_steps();
     test_parts_whose_belts_are_wiped_leave_the_grid();
     test_clearing_takes_every_part_off();
+    test_a_part_whose_belt_is_cleared_moves_to_the_nearest_belt();
+    test_of_belts_equally_near_the_higher_then_the_further_left_gets_the_part();
+    test_a_stranded_part_goes_back_to_the_belt_it_stepped_from();
+    test_a_stranded_part_goes_to_the_nearest_belt_when_it_cannot_go_back();
+    test_a_part_moved_off_a_cleared_belt_has_no_belt_to_go_back_to();
+    test_a_stranded_part_passes_over_belts_that_have_parts();
+    test_stranded_parts_move_oldest_first_and_stay_in_order();
+    test_a_stranded_part_with_no_free_belt_leaves_the_grid();
+    test_parts_queue_at_a_cleared_belt_and_go_on_once_it_is_back();
     test_a_part_is_binned_when_the_bin_takes_it();
     test_parts_taken_by_any_bin_add_to_the_one_count();
     test_parts_that_leave_the_grid_any_other_way_are_not_binned();

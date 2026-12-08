@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Drives the real window on a private X display: checks it opens on the route
-in fixtures/line.txt, then hovers, clicks, drags and right-clicks cells, wipes
-the belts with Backspace and reloads the layout with R, and checks the screen
-shows the hover outline, the belts, pointing the right way, and the source and
-bin exactly where expected, and a notice when a reload fails. Then watches the
+in fixtures/line.txt, then hovers, clicks, drags, right-clicks and right-drags
+cells, wipes the belts with Backspace and reloads the layout with R, and checks
+the screen shows the hover outline, the belts, pointing the right way, and the
+source and bin exactly where expected, and a notice when a reload fails. Then
+watches the
 parts the source feeds in step along the belts, one setting off every second,
 and the count above the grid go up by one for each the bin takes."""
 
@@ -61,8 +62,14 @@ NOTICE_STRIP = 30
 TIMEOUT = 10.0
 
 # What one cell shows: the colour at its centre, the colour where the hover
-# outline is drawn, and which way its arrow points (None when it has no arrow).
-Look = collections.namedtuple("Look", "centre edge arrow")
+# outline is drawn, which way its arrow points (None when it has no arrow), and
+# whether a part is on it.
+Look = collections.namedtuple("Look", "centre edge arrow part", defaults=(False,))
+
+# A point, as an offset from the cell centre, that a crate covers and that no
+# arrow reaches whichever way it points, nor the name on a source or a bin. A
+# crate on a belt has the belt's arrow on it, so the centre won't do.
+CRATE = (8, -8)
 
 # A belt's arrow passes through the cell centre, and its head is wider than its
 # shaft. So of four points diagonally off the centre, only the two on the head's
@@ -157,23 +164,24 @@ class Screen:
             centre = colour((x, y))
             matching = frozenset(o for o in WING_OFFSETS if colour((x + o[0], y + o[1])) == centre)
             arrow = None if len(matching) == len(WING_OFFSETS) else ARROWS.get(matching, "unclear")
-            return Look(centre, colour(self.cell_edge(*cell)), arrow)
+            part = colour((x + CRATE[0], y + CRATE[1])) == PART
+            return Look(centre, colour(self.cell_edge(*cell)), arrow, part)
 
         return {cell: look(cell) for cell in cells}
 
     def looks(self, cells):
-        """How each cell looks with no part on it. A part hides the middle of
+        """How each cell looks with no part on it. A part covers the middle of
         the cell it is on, and while there is a route there are always parts
         on it, so a cell seen under a part is looked at again once the part
         has stepped off. A part that stays put is left in the look."""
         looks = self.looks_now(cells)
         deadline = time.monotonic() + 2 * STEP
         while time.monotonic() < deadline:
-            covered = [cell for cell in cells if looks[cell].centre == PART]
+            covered = [cell for cell in cells if looks[cell].part]
             if not covered:
                 break
             time.sleep(0.1)
-            looks.update((cell, look) for cell, look in self.looks_now(covered).items() if look.centre != PART)
+            looks.update((cell, look) for cell, look in self.looks_now(covered).items() if not look.part)
         return looks
 
     def hover(self, col, row):
@@ -188,10 +196,17 @@ class Screen:
         x, y = self.cell_centre(col, row)
         run("xdotool", "mousemove", str(x), str(y), "click", "3")
 
+    def unsteady_right_click(self, col, row):
+        """Right-clicks a cell with the pointer slipping a few pixels, but
+        staying on the cell, while the button is down."""
+        x, y = self.cell_centre(col, row)
+        run("xdotool", "mousemove", str(x - 6), str(y - 6), "mousedown", "3", "sleep", "0.1",
+            "mousemove", str(x + 6), str(y + 6), "sleep", "0.1", "mouseup", "3")
+
     def press_key(self, key):
         run("xdotool", "key", key)
 
-    def drag(self, *cells):
+    def drag(self, *cells, button="1"):
         """Holds the button from the first cell through each later one, jumping
         straight from cell centre to cell centre with a single move each."""
         args = []
@@ -199,9 +214,13 @@ class Screen:
             x, y = self.cell_centre(*cell)
             args += ["mousemove", str(x), str(y)]
             if index == 0:
-                args += ["mousedown", "1"]
+                args += ["mousedown", button]
             args += ["sleep", "0.2"]
-        run("xdotool", *args, "mouseup", "1")
+        run("xdotool", *args, "mouseup", button)
+
+    def right_drag(self, *cells):
+        """As drag, holding the right button."""
+        self.drag(*cells, button="3")
 
     def foot(self):
         """A fingerprint of the strip along the bottom of the grid, where the
@@ -256,7 +275,7 @@ class Screen:
         of the count line, both from one screenshot."""
         colour, count = self.snapshot()
         looks = self.looks_in(colour, [*PATH, *BESIDE_THE_ROUTE])
-        return sorted(cell for cell, look in looks.items() if look.centre == PART), count
+        return sorted(cell for cell, look in looks.items() if look.part), count
 
     def part_cells(self):
         """Which cells on and beside the route show a part, from one
@@ -495,6 +514,54 @@ def main():
                 "right-clicking an empty cell should leave it empty",
             )
 
+            # Holding the right button and dragging clears every belt the
+            # pointer crosses, the one it set off from included, even though
+            # the pointer jumps over a cell in one move. It turns none of them,
+            # and the belts on either side stay as they are.
+            screen.right_drag((6, 1), (8, 1))
+            screen.expect(
+                {
+                    (5, 1): belt,
+                    (6, 1): plain,
+                    (7, 1): plain,
+                    (8, 1): Look(empty, outline, None),
+                    (9, 1): belt,
+                    (7, 0): plain,
+                    (7, 2): plain,
+                },
+                "right-dragging along a run should clear the belts it crosses, turn none and leave the rest",
+            )
+
+            # It clears a belt it only passes over, from one empty cell to
+            # another, and carries on round a corner. The belt at the top of
+            # the run it comes up is not reached, and is neither cleared nor
+            # turned.
+            screen.right_drag((9, 0), (9, 2))
+            screen.expect(
+                {(9, 0): plain, (9, 1): plain, (9, 2): Look(empty, outline, None), (10, 1): belt},
+                "right-dragging across a belt should clear it",
+            )
+            screen.right_drag((13, 3), (12, 3), (12, 2))
+            screen.expect(
+                {
+                    (13, 3): plain,
+                    (12, 3): plain,
+                    (12, 2): Look(empty, outline, None),
+                    corner: layout[(10, 4)],
+                    (11, 1): belt,
+                },
+                "right-dragging round a corner should clear the belts it crosses and no others",
+            )
+
+            # A right-click is still a click, turning the belt and clearing
+            # nothing, if the pointer slips a little while the button is down
+            # but stays on the cell.
+            screen.unsteady_right_click(5, 1)
+            screen.expect(
+                {(5, 1): Look(arrow, outline, "down"), (4, 1): plain, (10, 1): belt},
+                "a right-click that stays on one cell should turn its belt and clear nothing",
+            )
+
             # Laying belts over a turned belt keeps its direction: click it, then
             # drag across it onto an empty cell.
             screen.click(*corner)
@@ -519,6 +586,12 @@ def main():
                 },
                 "Backspace should wipe every belt and keep the source and the bin",
             )
+
+            # A right-drag clears belts only: across the source or the bin, it
+            # leaves them where they are.
+            for end in (SOURCE, BIN):
+                screen.right_drag((end[0] - 1, end[1]), (end[0] + 1, end[1]))
+                screen.expect({end: layout[end]}, "right-dragging across the source or the bin should leave it be")
 
             # The wiped grid takes new belts, which point right again even where
             # a turned belt used to be.
@@ -620,14 +693,69 @@ def main():
             )
             screen.parts_stay(queue, 4, "parts held up by a gap in the route should wait where they are")
 
-            # A part on a belt hides its arrow and nothing else.
-            if screen.looks_now([PATH[3]])[PATH[3]] != Look(PART, layout[PATH[3]].edge, None):
-                sys.exit("FAIL: a part should sit in the middle of the belt it is on")
+            # A part on a belt covers the belt's arrow and nothing else, and has
+            # that arrow on it instead, in a colour that shows against the
+            # crate, so which way the belt points can still be seen: down for
+            # the belt on the route, left for the one turned off it, which the
+            # pointer is still on.
+            crates = screen.looks_now([PATH[3], turned])
+            inked = crates[PATH[3]].centre
+            if inked in (PART, empty) or crates != {
+                PATH[3]: Look(inked, layout[PATH[3]].edge, "down", True),
+                turned: Look(inked, outline, "left", True),
+            }:
+                sys.exit(f"FAIL: a part should sit in the middle of the belt it is on and show its arrow; saw {crates}")
+
+            # A right-drag clears a belt even with a part on it, and the part
+            # is kept: it goes back at once to the belt it came from, the one
+            # before this on the route, which has no part on it. The other
+            # parts and belts stay as they are, and so does the count.
+            cleared, behind = PATH[3], PATH[2]
+            count = screen.count()
+            screen.right_drag((cleared[0] + 1, cleared[1]), cleared)
+            moved = sorted(behind if cell == cleared else cell for cell in queue)
+            screen.wait_for_parts(
+                moved,
+                "right-dragging over a belt should move the part on it back to the belt it came from at once",
+                timeout=STEP,
+            )
+            screen.expect(
+                {cleared: Look(empty, outline, None), behind: Look(inked, layout[behind].edge, "right", True)},
+                "right-dragging over a belt with a part on it should clear only that belt and keep the part",
+            )
+            screen.parts_stay(moved, 2, "a part moved off a cleared belt should wait at the gap with the others")
+            if screen.count() != count:
+                sys.exit("FAIL: clearing a belt from under a part should not change the count")
+
+            # Lay the belt again and turn it to point down the route as before:
+            # the part that was moved off it steps back onto it and waits
+            # there, behind the part on the belt turned off the route.
+            screen.click(*cleared)
+            screen.right_click(*cleared)
+            screen.wait_for_parts(queue, "a part moved off a cleared belt should go on once the belt is laid again")
+            screen.wait_until(
+                lambda: screen.looks_now([cleared])[cleared],
+                lambda look: look == Look(inked, outline, "down", True),
+                "the belt cleared should be laid again, with the part back on it",
+                timeout=STEP,
+            )
+            screen.parts_stay(queue, 2, "the parts should queue again behind the belt turned off the route")
+
+            # Turning a belt under a part shows on the crate at each turn. The
+            # part stays put while the belt points nowhere it can go: up, at
+            # a belt pointing back at it, then right, at an empty cell.
+            for direction in ("up", "right"):
+                screen.right_click(*turned)
+                screen.wait_until(
+                    lambda: screen.looks_now([turned])[turned],
+                    lambda look: look == Look(inked, outline, direction, True),
+                    f"right-clicking a belt under a part should show its arrow pointing {direction} on the crate",
+                    timeout=STEP,
+                )
 
             # Turn the belt back and they all set off together, the source
             # feeds again, and the route settles back to parts two cells apart.
-            for _ in range(3):
-                screen.right_click(*turned)
+            screen.right_click(*turned)
             moved_up = [PATH[PATH.index(cell) + 1] for cell in queue]
             screen.follow_parts(
                 [queue, [*moved_up, SOURCE]],

@@ -51,6 +51,12 @@ void grid_clear_belts(Grid *grid);
    cells always share a side, so the run has no diagonal gaps. */
 void grid_fill_segment(Grid *grid, double x0, double y0, double x1, double y1, Tile tile);
 
+/* Empties every cell holding a belt that the straight segment from (x0, y0)
+   to (x1, y1) passes through: the same cells grid_fill_segment would go over.
+   Sources and bins stay, as does every belt the segment misses. Returns
+   whether any belt was cleared. */
+bool grid_clear_segment(Grid *grid, double x0, double y0, double x1, double y1);
+
 /* Turns the belt in a cell a quarter turn clockwise. Returns false, changing
    nothing, if there is no belt there. */
 bool grid_rotate_belt(Grid *grid, int col, int row);
