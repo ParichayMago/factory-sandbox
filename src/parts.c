@@ -71,8 +71,12 @@ static bool any_on(const Part *items, int count, Part cell)
     return false;
 }
 
-void parts_clear(Parts *parts)
+void parts_clear(Parts *parts, const Grid *grid)
 {
+    for (int i = 0; i < parts->count; i++) {
+        if (grid_get(grid, parts->items[i].col, parts->items[i].row).kind == TILE_BIN)
+            parts->binned++;
+    }
     parts->count = 0;
 }
 
@@ -103,6 +107,8 @@ bool parts_step(Parts *parts, const Grid *grid)
         Part part = parts->items[i];
         TileKind under = grid_get(grid, part.col, part.row).kind;
         if (under == TILE_BIN || under == TILE_EMPTY) {
+            if (under == TILE_BIN)
+                parts->binned++;
             changed = true;
             continue;
         }

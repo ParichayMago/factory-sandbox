@@ -39,10 +39,12 @@ typedef struct {
     bool dragging;
     double drag_x;
     double drag_y;
-    /* The banner across the bottom of the window that says why a reload failed,
+    /* The banner across the bottom of the grid that says why a reload failed,
        and the label in it. Hidden while there is nothing to say. */
     GtkWidget *notice;
     GtkWidget *notice_label;
+    /* The line above the grid that says how many parts the bins have taken. */
+    GtkWidget *count_label;
 } App;
 
 /* The grid is one pixel larger than its cells so the closing lines fit. */
@@ -334,6 +336,14 @@ static gboolean on_pointer_left(GtkWidget *area, GdkEventCrossing *event, gpoint
     return GDK_EVENT_PROPAGATE;
 }
 
+/* Puts the number of parts binned so far on the line above the grid. */
+static void show_count(App *app)
+{
+    gchar *text = g_strdup_printf("Parts in " BIN_NAME ": %d", app->parts.binned);
+    gtk_label_set_text(GTK_LABEL(app->count_label), text);
+    g_free(text);
+}
+
 /* Runs once every step for as long as the window is up. */
 static gboolean on_step(gpointer user_data)
 {
@@ -341,7 +351,10 @@ static gboolean on_step(gpointer user_data)
 
     /* Parts with nowhere to go are stepped all the same, so that they go on
        as soon as the belts give them a way. */
+    int binned = app->parts.binned;
     bool changed = parts_step(&app->parts, app->grid);
+    if (app->parts.binned != binned)
+        show_count(app);
 
     /* A feed that is due stays due while there is no route, so the first part
        sets off in the step after a route is laid. */
@@ -389,26 +402,29 @@ static Grid *new_start_grid(gchar **problem)
     return grid;
 }
 
-/* Goes back to the starting layout, with no parts on it. If it can't be loaded,
-   whatever is on the grid stays and the notice says why, as does the terminal. */
+/* Goes back to the starting layout, with no parts on it. If it can't be
+   loaded, whatever is on the grid stays and the notice says why, as does the
+   terminal. The count of parts binned starts again from none either way. */
 static void reload_start_layout(App *app)
 {
     gchar *problem = NULL;
     Grid *start = new_start_grid(&problem);
     if (start) {
+        parts_clear(&app->parts, app->grid);
         grid_free(app->grid);
         app->grid = start;
-        parts_clear(&app->parts);
         gtk_widget_hide(app->notice);
-        return;
+    } else {
+        gchar *message = g_strdup_printf("Could not reload: %s. The grid is unchanged.", problem);
+        g_printerr("%s\n", message);
+        gtk_label_set_text(GTK_LABEL(app->notice_label), message);
+        gtk_widget_show(app->notice);
+        g_free(message);
+        g_free(problem);
     }
 
-    gchar *message = g_strdup_printf("Could not reload: %s. The grid is unchanged.", problem);
-    g_printerr("%s\n", message);
-    gtk_label_set_text(GTK_LABEL(app->notice_label), message);
-    gtk_widget_show(app->notice);
-    g_free(message);
-    g_free(problem);
+    app->parts.binned = 0;
+    show_count(app);
 }
 
 /* The notice's only button is the one that closes it. */
@@ -440,8 +456,11 @@ static gboolean on_key_press(GtkWidget *window, GdkEventKey *event, gpointer use
     case GDK_KEY_BackSpace:
         grid_clear_belts(app->grid);
         /* The parts go with the belts, even one on the source, where it
-           would otherwise wait, covering the source's name, for a belt. */
-        parts_clear(&app->parts);
+           would otherwise wait, covering the source's name, for a belt. The
+           bins stay, and so does the count of what they have taken, which
+           a part on a bin adds to. */
+        parts_clear(&app->parts, app->grid);
+        show_count(app);
         break;
     case GDK_KEY_r:
     case GDK_KEY_R:
@@ -497,7 +516,28 @@ static void on_activate(GtkApplication *gtk_app, gpointer user_data)
     gtk_overlay_add_overlay(GTK_OVERLAY(overlay), app->notice);
     g_signal_connect(overlay, "get-child-position", G_CALLBACK(on_place_notice), NULL);
 
-    gtk_container_add(GTK_CONTAINER(window), overlay);
+    /* The count has a line of its own above the grid, starting at the top left
+       of the window, so that it covers no cell and no part or notice covers
+       it. It is in the colours of the grid's surround. */
+    app->count_label = gtk_label_new(NULL);
+    gtk_widget_set_name(app->count_label, "count");
+    gtk_label_set_xalign(GTK_LABEL(app->count_label), 0);
+    show_count(app);
+
+    GtkCssProvider *count_style = gtk_css_provider_new();
+    gtk_css_provider_load_from_data(count_style,
+                                    "#count { background-color: #1c2126; color: #e1e8f2;"
+                                    " padding: 6px 10px; font-weight: bold; }",
+                                    -1, NULL);
+    gtk_style_context_add_provider(gtk_widget_get_style_context(app->count_label), GTK_STYLE_PROVIDER(count_style),
+                                   GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+    g_object_unref(count_style);
+
+    GtkWidget *rows = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    gtk_box_pack_start(GTK_BOX(rows), app->count_label, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(rows), overlay, TRUE, TRUE, 0);
+
+    gtk_container_add(GTK_CONTAINER(window), rows);
     gtk_widget_show_all(window);
 }
 

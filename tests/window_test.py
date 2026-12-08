@@ -4,7 +4,8 @@ in fixtures/line.txt, then hovers, clicks, drags and right-clicks cells, wipes
 the belts with Backspace and reloads the layout with R, and checks the screen
 shows the hover outline, the belts, pointing the right way, and the source and
 bin exactly where expected, and a notice when a reload fails. Then watches the
-parts the source feeds in step along the belts, one setting off every second."""
+parts the source feeds in step along the belts, one setting off every second,
+and the count above the grid go up by one for each the bin takes."""
 
 import collections
 import os
@@ -47,6 +48,13 @@ def convoy(path, step):
     one on the source every STEPS_PER_FEED steps."""
     return sorted(path[at] for at in range(step % STEPS_PER_FEED, min(step, len(path) - 1) + 1, STEPS_PER_FEED))
 
+
+def binned(path, step):
+    """How many parts the bin has taken by then: a part is on the bin, the last
+    cell of the path, for one step, and is taken at the next."""
+    return len(range(len(path), step + 1, STEPS_PER_FEED))
+
+
 # How much of the grid's bottom the notice is sure to cover, in pixels.
 NOTICE_STRIP = 30
 
@@ -80,9 +88,14 @@ def window_geometry(window):
 
 class Screen:
     def __init__(self, window, workdir):
+        # The grid fills the window but for the line above it that shows the
+        # count, which runs the width of the window.
         x, y, width, height = window_geometry(window)
+        self.count_line = (x, y, width, height - (ROWS * CELL + 1))
+        if self.count_line[3] < 10:
+            sys.exit(f"FAIL: the window should have a line above the grid for the count; it is {width} x {height}")
         self.grid_x = x + (width - (COLS * CELL + 1)) // 2
-        self.grid_y = y + (height - (ROWS * CELL + 1)) // 2
+        self.grid_y = y + self.count_line[3]
         self.outside = (x + width + 50, y + height + 50)
         self.shot = os.path.join(workdir, "screen.png")
 
@@ -93,8 +106,10 @@ class Screen:
         """A point on the left side of the cell's hover outline."""
         return self.grid_x + col * CELL + 2, self.grid_y + row * CELL + CELL // 2
 
-    def colours(self):
-        """Takes a screenshot and returns a function giving the colour at a point."""
+    def snapshot(self):
+        """Takes a screenshot and returns a function giving the colour at a
+        point, and a fingerprint of the count line, which is the same for as
+        long as the line reads the same."""
         run("scrot", "-o", self.shot)
         pixbuf = GdkPixbuf.Pixbuf.new_from_file(self.shot)
         pixels, stride, channels = pixbuf.get_pixels(), pixbuf.get_rowstride(), pixbuf.get_n_channels()
@@ -103,11 +118,39 @@ class Screen:
             offset = point[1] * stride + point[0] * channels
             return tuple(pixels[offset:offset + 3])
 
-        return colour
+        x, y, width, height = self.count_line
+        count = hash(b"".join(
+            pixels[row * stride + x * channels:row * stride + (x + width) * channels] for row in range(y, y + height)
+        ))
+        return colour, count
+
+    def colours(self):
+        """Takes a screenshot and returns a function giving the colour at a point."""
+        return self.snapshot()[0]
+
+    def count(self):
+        """A fingerprint of the count line as it reads now."""
+        return self.snapshot()[1]
+
+    def count_text(self):
+        """How far from the left of the window the count's text starts and
+        ends, in pixels, or None if its line is blank. The text is whatever
+        on the line is not the colour of the line's right-hand end."""
+        colour = self.colours()
+        x, y, width, height = self.count_line
+        blank = colour((x + width - 1, y + height // 2))
+        inked = [
+            column for column in range(width)
+            if any(colour((x + column, y + row)) != blank for row in range(height))
+        ]
+        return (inked[0], inked[-1]) if inked else None
 
     def looks_now(self, cells):
         """How each cell looks, from one screenshot."""
-        colour = self.colours()
+        return self.looks_in(self.colours(), cells)
+
+    def looks_in(self, colour, cells):
+        """How each cell looks in a screenshot, given its colours."""
 
         def look(cell):
             x, y = self.cell_centre(*cell)
@@ -208,11 +251,17 @@ class Screen:
     def expect(self, expected, what):
         self.wait_for(list(expected), lambda looks: looks == expected, f"{what}; expected {expected}")
 
+    def parts_and_count(self):
+        """Which cells on and beside the route show a part, and a fingerprint
+        of the count line, both from one screenshot."""
+        colour, count = self.snapshot()
+        looks = self.looks_in(colour, [*PATH, *BESIDE_THE_ROUTE])
+        return sorted(cell for cell, look in looks.items() if look.centre == PART), count
+
     def part_cells(self):
         """Which cells on and beside the route show a part, from one
         screenshot."""
-        looks = self.looks_now([*PATH, *BESIDE_THE_ROUTE])
-        return sorted(cell for cell, look in looks.items() if look.centre == PART)
+        return self.parts_and_count()[0]
 
     def wait_for_parts(self, cells, what, timeout=TIMEOUT):
         """Waits until there are parts on exactly these cells."""
@@ -221,18 +270,22 @@ class Screen:
     def follow_parts(self, frames, what):
         """Watches the parts, last seen on the cells in the first of these
         frames, go through the rest. Every frame must be seen in turn with
-        nothing else in between, and each must last about a step."""
+        nothing else in between, and each must last about a step. Returns, for
+        each frame, the fingerprints the count line had while the parts were
+        as in that frame."""
         frames = [sorted(frame) for frame in frames]
         at, arrivals = 0, []
+        counts = [set() for _ in frames]
         deadline = time.monotonic() + TIMEOUT
         while at < len(frames) - 1:
-            seen = self.part_cells()
+            seen, count = self.parts_and_count()
             if seen == frames[at + 1]:
                 at += 1
                 arrivals.append(time.monotonic())
             elif seen != frames[at] or time.monotonic() > deadline:
                 sys.exit(f"FAIL: {what}: after parts on {frames[at]} there should be parts on {frames[at + 1]}; "
                          f"saw them on {seen}")
+            counts[at].add(count)
             time.sleep(0.05)
 
         # The first arrival opens the first full step that was watched.
@@ -240,6 +293,7 @@ class Screen:
         took = arrivals[-1] - arrivals[0]
         if steps > 0 and not 0.8 * STEP * steps < took < 1.5 * STEP * steps:
             sys.exit(f"FAIL: {what}: the parts took {took:.2f} s over {steps} steps; each should take {STEP} s")
+        return counts
 
     def parts_stay(self, cells, steps, what):
         """Checks there are parts on exactly these cells now, and for this
@@ -298,6 +352,10 @@ def main():
         try:
             window = run("xdotool", "search", "--sync", "--onlyvisible", "--name", "^Factory Sandbox$").split()[0]
             screen = Screen(window, workdir)
+
+            # How the count reads before the bin has taken anything: the first
+            # part needs several steps to get there.
+            fresh = screen.count()
 
             first, second, untouched = (3, 2), (17, 10), (4, 2)
             cells = [first, second, untouched]
@@ -647,7 +705,101 @@ def main():
                 {(9, 5): belt, (10, 5): layout[BIN], SOURCE: plain, PATH[1]: plain},
                 "R should load a layout with no source",
             )
+            none = screen.count()
             screen.parts_stay([], 3, "there should be no parts on a layout with no source")
+
+            # R has put the count back to what the window opened with, though
+            # the bin has taken many parts since then.
+            if none != fresh:
+                sys.exit("FAIL: R should put the count back to what it was when the window opened")
+
+            # The count is at the top left of the window, on a line of its own
+            # above the grid, so that its text lies over no cell.
+            text = screen.count_text()
+            if not text or not 0 < text[0] < CELL or not text[1] < COLS * CELL // 2:
+                sys.exit(f"FAIL: the count should be at the top left of the window; its text spans {text}")
+
+            # The line above the grid counts the parts the bin has taken, from
+            # none each time R loads a layout. So it reads the same all the
+            # while there are no parts, and on the starting route until the
+            # first part to reach the bin is gone from it. From then it reads
+            # one more each time a part on the bin is gone, changing as the
+            # part goes and at no other time.
+            if screen.count() != none:
+                sys.exit("FAIL: the count should stay as it is while there are no parts")
+            shutil.copy(os.path.join(ROOT, "fixtures", "line.txt"), layout_path)
+            screen.press_key("r")
+            screen.wait_for_parts([SOURCE], "the source should feed a part into the starting route")
+            steps = len(PATH) + 6
+            counts = screen.follow_parts(
+                [convoy(PATH, step) for step in range(steps)],
+                "parts should set off one a second along the starting route",
+            )
+            reads = {}
+            for step, seen in enumerate(counts):
+                reads.setdefault(binned(PATH, step), set()).update(seen)
+            if reads[0] != {none}:
+                sys.exit("FAIL: the count should read as it does after R until the bin has taken a part")
+            if any(len(read) != 1 for read in reads.values()) or len(set().union(*reads.values())) != len(reads):
+                sys.exit(f"FAIL: the count should change each time the bin takes a part, and only then; over {steps} "
+                         f"steps it read, by how many parts the bin had taken, {reads}")
+
+            # Backspace takes the parts on the belts away uncounted and keeps
+            # the count of those the bin has taken. The parts were last seen
+            # with one on the bin, which is the bin's whether Backspace takes
+            # it off or, the key landing a step late, the bin already has. So
+            # the count goes up by that one, to a number not shown before, and
+            # then stays there. R puts it back to none along with the grid.
+            screen.press_key("BackSpace")
+            screen.wait_for_parts([], "Backspace should take the parts away with the belts at once", timeout=STEP)
+            kept = screen.count()
+            if {kept} in reads.values():
+                sys.exit("FAIL: Backspace should count the part on the bin and keep the count of those before it")
+            screen.parts_stay([], 2, "the source should feed nothing in while there are no belts")
+            if screen.count() != kept:
+                sys.exit("FAIL: the count should stay as it is once Backspace has taken the parts away")
+            # R starts the count again whether or not it can load the layout.
+            # Each time round here, R first loads the starting layout, which
+            # puts the count back to none and takes down any notice. Once the
+            # bin has taken a part from the route, the belts are wiped so that
+            # the count holds still, and the file is spoilt. Then R puts up
+            # the notice for that fault and leaves the grid as Backspace left
+            # it, but puts the count back to none all the same.
+            faults = (
+                ("missing", lambda: os.remove(layout_path), missing),
+                ("malformed", lambda: write_layout("S>?\n"), malformed),
+            )
+            for fault, spoil, notice in faults:
+                shutil.copy(os.path.join(ROOT, "fixtures", "line.txt"), layout_path)
+                screen.press_key("r")
+                screen.wait_until(screen.count, lambda count: count == none, "R should start the count again", 2 * STEP)
+                screen.wait_for_parts([SOURCE], "the source should feed a part into the route R brought back")
+                screen.follow_parts(
+                    [convoy(PATH, step) for step in range(len(PATH) + 2)],
+                    "parts should set off one a second along the route R brought back",
+                )
+                screen.press_key("BackSpace")
+                screen.wait_for_parts([], "Backspace should take the parts away with the belts at once", timeout=STEP)
+                screen.wait_for_foot(lambda foot: foot == clear_foot, "a reload that works should take the notice down")
+                if screen.count() == none:
+                    sys.exit("FAIL: the count should have gone up once the bin had taken a part")
+
+                spoil()
+                screen.press_key("r")
+                screen.wait_until(
+                    screen.count,
+                    lambda count: count == none,
+                    f"R should start the count again even when the layout is {fault}",
+                    2 * STEP,
+                )
+                screen.wait_for_foot(
+                    lambda foot: foot == notice,
+                    f"R should put up a notice that says the layout is {fault}",
+                )
+                screen.expect(wiped, f"R should leave the grid alone when the layout is {fault}")
+                screen.parts_stay([], 2, f"R should bring back no route when the layout is {fault}")
+                if screen.count() != none:
+                    sys.exit("FAIL: the count should stay as R left it while there are no parts")
 
             if app.poll() is not None:
                 sys.exit(f"FAIL: app exited with status {app.returncode}")

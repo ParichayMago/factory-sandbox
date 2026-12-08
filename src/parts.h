@@ -14,15 +14,20 @@ typedef struct {
 
 /* The parts on a grid, oldest first. No two are ever on the same cell, so room
    for one part per cell of the grid is always enough. The caller provides the
-   room: point items at it, set room to how many it holds, and count to 0. */
+   room: point items at it, set room to how many it holds, and count to 0.
+
+   binned is how many parts the bins have taken. Stepping the parts counts it
+   up and nothing counts it down: the caller sets it to 0 to start a count. */
 typedef struct {
     Part *items;
     int count;
     int room;
+    int binned;
 } Parts;
 
-/* Takes every part off the grid. */
-void parts_clear(Parts *parts);
+/* Takes every part off the grid. A part that is on a bin counts as binned, as
+   it would at its next step; the others go uncounted. */
+void parts_clear(Parts *parts, const Grid *grid);
 
 /* Feeds parts in: puts a new part on every source that has a route, which is
    to say a belt beside it from which the belts as they are would carry a part
@@ -37,8 +42,9 @@ bool parts_feed(Parts *parts, const Grid *grid);
      there is none, so that nothing sets off towards a gap;
    - a belt carries it onto the cell the belt points at, if that is another
      belt or a bin;
-   - a bin takes it off the grid;
-   - an empty cell drops it off the grid, as when its belt has been wiped.
+   - a bin takes it off the grid, and it is counted as binned;
+   - an empty cell drops it off the grid, uncounted, as when its belt has
+     been wiped.
 
    A part never moves onto a belt that points straight back at the cell it is
    on, nor onto a cell another part is on. With nowhere to go it stays where it

@@ -418,9 +418,95 @@ static void test_clearing_takes_every_part_off(void)
     put_part(&line.parts, 2, 0);
     put_part(&line.parts, 0, 0);
 
-    parts_clear(&line.parts);
+    parts_clear(&line.parts, grid);
     assert_parts(&line.parts, grid, "....\n");
     assert(!parts_step(&line.parts, grid));
+    grid_free(grid);
+}
+
+static void test_a_part_is_binned_when_the_bin_takes_it(void)
+{
+    Grid *grid = grid_of("S>B\n");
+    Line line;
+    line_init(&line);
+    put_part(&line.parts, 1, 0);
+
+    /* Not on its way to the bin, nor while the bin holds it. */
+    assert(line.parts.binned == 0);
+    assert(parts_step(&line.parts, grid));
+    assert_parts(&line.parts, grid, "..0\n");
+    assert(line.parts.binned == 0);
+
+    assert(parts_step(&line.parts, grid));
+    assert_parts(&line.parts, grid, "...\n");
+    assert(line.parts.binned == 1);
+
+    /* Once, however often the empty line is stepped. */
+    assert(!parts_step(&line.parts, grid));
+    assert(line.parts.binned == 1);
+    grid_free(grid);
+}
+
+static void test_parts_taken_by_any_bin_add_to_the_one_count(void)
+{
+    Grid *grid = grid_of("B<.>B\n");
+    Line line;
+    line_init(&line);
+    line.parts.binned = 5;
+    put_part(&line.parts, 1, 0);
+    put_part(&line.parts, 3, 0);
+
+    assert(parts_step(&line.parts, grid));
+    assert_parts(&line.parts, grid, "0...1\n");
+    assert(line.parts.binned == 5);
+    assert(parts_step(&line.parts, grid));
+    assert_parts(&line.parts, grid, ".....\n");
+    assert(line.parts.binned == 7);
+    grid_free(grid);
+}
+
+static void test_parts_that_leave_the_grid_any_other_way_are_not_binned(void)
+{
+    Grid *grid = grid_of("S>>B\n");
+    Line line;
+    line_init(&line);
+    put_part(&line.parts, 2, 0);
+    put_part(&line.parts, 1, 0);
+
+    /* Dropped where their belts were wiped. */
+    grid_clear_belts(grid);
+    assert(parts_step(&line.parts, grid));
+    assert_parts(&line.parts, grid, "....\n");
+    assert(line.parts.binned == 0);
+
+    grid_free(grid);
+
+    /* Cleared off a source or a belt, which leaves the count as it was. */
+    grid = grid_of("S>>B\n");
+    line.parts.binned = 3;
+    put_part(&line.parts, 1, 0);
+    put_part(&line.parts, 0, 0);
+    parts_clear(&line.parts, grid);
+    assert(!parts_step(&line.parts, grid));
+    assert(line.parts.binned == 3);
+    grid_free(grid);
+}
+
+static void test_a_part_cleared_off_a_bin_is_binned(void)
+{
+    Grid *grid = grid_of("S>>B\n");
+    Line line;
+    line_init(&line);
+    line.parts.binned = 3;
+    put_part(&line.parts, 3, 0);
+    put_part(&line.parts, 2, 0);
+
+    /* The bin has the one on it already, though not yet the one behind. */
+    parts_clear(&line.parts, grid);
+    assert_parts(&line.parts, grid, "....\n");
+    assert(line.parts.binned == 4);
+    assert(!parts_step(&line.parts, grid));
+    assert(line.parts.binned == 4);
     grid_free(grid);
 }
 
@@ -447,11 +533,16 @@ static void test_parts_fed_every_other_step_travel_two_cells_apart(void)
         "3.2..\n...1.\n....0\n",
         ".2.1.\n.....\n...0.\n",
     };
+    /* How many parts have been binned after each step: one more each time
+       a part that was on the bin is gone. */
+    const int binned[] = {0, 0, 0, 0, 0, 0, 0, 1, 1, 2};
+    assert(COUNT(binned) == COUNT(steps));
     for (size_t i = 0; i < COUNT(steps); i++) {
         parts_step(&line.parts, grid);
         if (i % 2 == 0)
             assert(parts_feed(&line.parts, grid));
         assert_parts(&line.parts, grid, steps[i]);
+        assert(line.parts.binned == binned[i]);
     }
     grid_free(grid);
 }
@@ -545,6 +636,10 @@ int main(void)
     test_part_goes_the_way_its_belt_points_when_it_steps();
     test_parts_whose_belts_are_wiped_leave_the_grid();
     test_clearing_takes_every_part_off();
+    test_a_part_is_binned_when_the_bin_takes_it();
+    test_parts_taken_by_any_bin_add_to_the_one_count();
+    test_parts_that_leave_the_grid_any_other_way_are_not_binned();
+    test_a_part_cleared_off_a_bin_is_binned();
     test_parts_fed_every_other_step_travel_two_cells_apart();
     test_parts_queue_one_to_a_cell_behind_a_stopped_part();
     test_part_on_a_source_waits_for_its_belt_to_clear();
