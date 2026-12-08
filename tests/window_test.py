@@ -26,6 +26,11 @@ APP = os.path.join(ROOT, "build", "factory-sandbox")
 
 # Must match src/main.c.
 COLS, ROWS, CELL = 20, 12, 40
+# How thick the grid lines are, in pixels. Each is centred on the first pixel
+# of the cells after it, so the lines around the grid reach outside its cells.
+LINE = 3
+# How wide the rail along each side of a belt is, in pixels.
+RAIL = 6
 
 # Where fixtures/line.txt lands: its 5 x 3 picture sits in the middle of the
 # grid, with the odd row left below it.
@@ -61,14 +66,14 @@ NOTICE_STRIP = 30
 
 TIMEOUT = 10.0
 
-# What one cell shows: the colour at its centre, the colour where the hover
-# outline is drawn, which way its arrow points (None when it has no arrow), and
-# whether a part is on it.
+# What one cell shows: the colour at its centre, the colour at its left edge,
+# which way its arrow points (None when it has no arrow), and whether a part is
+# on it. The edge is the hover outline's colour while the cell is outlined, on
+# the grid line there, and otherwise the cell's own just inside that line.
 Look = collections.namedtuple("Look", "centre edge arrow part", defaults=(False,))
 
 # A point, as an offset from the cell centre, that a crate covers and that no
-# arrow reaches whichever way it points, nor the name on a source or a bin. A
-# crate on a belt has the belt's arrow on it, so the centre won't do.
+# arrow reaches whichever way it points, nor the name on a source or a bin.
 CRATE = (8, -8)
 
 # A belt's arrow passes through the cell centre, and its head is wider than its
@@ -82,6 +87,13 @@ ARROWS = {
     frozenset({(-WING, -WING), (WING, -WING)}): "up",
 }
 WING_OFFSETS = sorted(set().union(*ARROWS))
+
+# A belt has a tick at the middle of the edge it carries parts out by, between
+# that edge and where a crate reaches, so a crate doesn't hide it. A point on
+# the tick is this far from the cell centre, and a point this far along the
+# edge from it is off the tick.
+TICK, BESIDE_TICK = 15, 5
+WAYS = {"right": (1, 0), "down": (0, 1), "left": (-1, 0), "up": (0, -1)}
 
 
 def run(*args):
@@ -98,11 +110,11 @@ class Screen:
         # The grid fills the window but for the line above it that shows the
         # count, which runs the width of the window.
         x, y, width, height = window_geometry(window)
-        self.count_line = (x, y, width, height - (ROWS * CELL + 1))
+        self.count_line = (x, y, width, height - (ROWS * CELL + LINE))
         if self.count_line[3] < 10:
             sys.exit(f"FAIL: the window should have a line above the grid for the count; it is {width} x {height}")
-        self.grid_x = x + (width - (COLS * CELL + 1)) // 2
-        self.grid_y = y + self.count_line[3]
+        self.grid_x = x + (width - (COLS * CELL + LINE)) // 2 + LINE // 2
+        self.grid_y = y + self.count_line[3] + LINE // 2
         self.outside = (x + width + 50, y + height + 50)
         self.shot = os.path.join(workdir, "screen.png")
 
@@ -110,8 +122,15 @@ class Screen:
         return self.grid_x + col * CELL + CELL // 2, self.grid_y + row * CELL + CELL // 2
 
     def cell_edge(self, col, row):
-        """A point on the left side of the cell's hover outline."""
-        return self.grid_x + col * CELL + 2, self.grid_y + row * CELL + CELL // 2
+        """A point just inside the cell's left side, below the middle of that
+        side, where a belt running left has its tick."""
+        return self.grid_x + col * CELL + LINE // 2 + 1, self.grid_y + row * CELL + CELL // 2 + BESIDE_TICK
+
+    def cell_outline(self, col, row):
+        """A point on the left side of the cell's hover outline, which is drawn
+        on the grid line there, just outside the cell."""
+        x, y = self.cell_edge(col, row)
+        return x - 1, y
 
     def snapshot(self):
         """Takes a screenshot and returns a function giving the colour at a
@@ -158,6 +177,9 @@ class Screen:
 
     def looks_in(self, colour, cells):
         """How each cell looks in a screenshot, given its colours."""
+        # The grid lines' own colour, from the corner of the grid, which no
+        # cell's outline reaches.
+        line = colour((self.grid_x - LINE // 2, self.grid_y - LINE // 2))
 
         def look(cell):
             x, y = self.cell_centre(*cell)
@@ -165,9 +187,40 @@ class Screen:
             matching = frozenset(o for o in WING_OFFSETS if colour((x + o[0], y + o[1])) == centre)
             arrow = None if len(matching) == len(WING_OFFSETS) else ARROWS.get(matching, "unclear")
             part = colour((x + CRATE[0], y + CRATE[1])) == PART
-            return Look(centre, colour(self.cell_edge(*cell)), arrow, part)
+            edge = colour(self.cell_outline(*cell))
+            if edge == line:
+                edge = colour(self.cell_edge(*cell))
+            return Look(centre, edge, arrow, part)
 
         return {cell: look(cell) for cell in cells}
+
+    def insides(self, cells):
+        """Every colour inside each cell, between the grid lines around it,
+        from one screenshot."""
+        colour = self.colours()
+        inside = range(LINE // 2 + 1, CELL - LINE // 2)
+        return {
+            (col, row): tuple(
+                colour((self.grid_x + col * CELL + x, self.grid_y + row * CELL + y)) for y in inside for x in inside
+            )
+            for col, row in cells
+        }
+
+    def ticks(self, cells):
+        """Which edges of each cell have a tick at the middle of them, from
+        one screenshot: those where the middle of the edge is not the colour
+        the edge is beside it."""
+        colour = self.colours()
+
+        def ticked(cell):
+            x, y = self.cell_centre(*cell)
+            return [
+                way for way, (dx, dy) in WAYS.items()
+                if colour((x + TICK * dx, y + TICK * dy))
+                != colour((x + TICK * dx - BESIDE_TICK * dy, y + TICK * dy + BESIDE_TICK * dx))
+            ]
+
+        return {cell: ticked(cell) for cell in cells}
 
     def looks(self, cells):
         """How each cell looks with no part on it. A part covers the middle of
@@ -390,6 +443,16 @@ def main():
             )[first].centre
             plain = Look(empty, empty, None)
 
+            # The grid lines are LINE pixels thick, in a colour of their own,
+            # with the empty cells showing right up to them on both sides.
+            colour = screen.colours()
+            x, y = screen.cell_centre(*first)
+            reach = LINE // 2
+            across = [colour((x - CELL // 2 + offset, y)) for offset in range(-reach - 1, reach + 2)]
+            line = across[reach + 1]
+            if line == empty or across != [empty, *[line] * LINE, empty]:
+                sys.exit(f"FAIL: the grid lines should be {LINE} pixels thick; across one the screen shows {across}")
+
             # The grid starts with the route: a source, belts whose arrows lead
             # from it to the bin, and nothing beside them. The source and the
             # bin each have a colour of their own.
@@ -401,6 +464,12 @@ def main():
                 "the window did not open on the route in fixtures/line.txt",
             )
             layout = {cell: start[cell] for cell in (SOURCE, BIN, *ROUTE)}
+
+            # Each belt also has a tick at the middle of the edge it carries
+            # parts out by, and none on its other edges.
+            ticks = screen.ticks(ROUTE)
+            if ticks != {cell: [way] for cell, way in ROUTE.items()}:
+                sys.exit(f"FAIL: each belt should have a tick on the edge its arrow points at; saw {ticks}")
 
             screen.hover(*first)
             outline = screen.wait_for(
@@ -442,6 +511,12 @@ def main():
                 {first: belt, second: hovered_belt, untouched: plain},
                 "clicking a second cell should add a second belt like the first",
             )
+
+            # The outline is drawn around a cell, not over it: the belt the
+            # pointer is on looks the same inside as the one it has left.
+            insides = screen.insides([first, second])
+            if insides[first] != insides[second]:
+                sys.exit("FAIL: the hover outline should cover nothing inside the cell it is around")
 
             # The route's belts are ordinary belts, and its ends look like neither
             # a belt nor each other.
@@ -693,18 +768,30 @@ def main():
             )
             screen.parts_stay(queue, 4, "parts held up by a gap in the route should wait where they are")
 
-            # A part on a belt covers the belt's arrow and nothing else, and has
-            # that arrow on it instead, in a colour that shows against the
-            # crate, so which way the belt points can still be seen: down for
-            # the belt on the route, left for the one turned off it, which the
+            # A part on a belt hides the belt's arrow and nothing else: on the
+            # belt on the route, and on the one turned off it, which the
             # pointer is still on.
             crates = screen.looks_now([PATH[3], turned])
-            inked = crates[PATH[3]].centre
-            if inked in (PART, empty) or crates != {
-                PATH[3]: Look(inked, layout[PATH[3]].edge, "down", True),
-                turned: Look(inked, outline, "left", True),
+            if crates != {
+                PATH[3]: Look(PART, layout[PATH[3]].edge, None, True),
+                turned: Look(PART, outline, None, True),
             }:
-                sys.exit(f"FAIL: a part should sit in the middle of the belt it is on and show its arrow; saw {crates}")
+                sys.exit(f"FAIL: a part should sit in the middle of the belt it is on and hide its arrow; saw {crates}")
+
+            # The tick on each belt still shows beside the crate, on the edge
+            # the belt carries parts out by.
+            ticks = screen.ticks([PATH[3], turned])
+            if ticks != {PATH[3]: ["down"], turned: ["left"]}:
+                sys.exit(f"FAIL: a belt's tick should show which way it runs beside the part on it; saw {ticks}")
+
+            # The crate sits between the belt's rails and covers neither: the
+            # belt on the route runs down, and the rail along its left shows
+            # beside the crate at its full width.
+            colour = screen.colours()
+            x, y = screen.cell_edge(*PATH[3])
+            rail = [colour((x + offset, y)) for offset in range(RAIL)]
+            if rail != [layout[PATH[3]].edge] * RAIL:
+                sys.exit(f"FAIL: a part should sit between the rails of its belt, not over them; the rail shows {rail}")
 
             # A right-drag clears a belt even with a part on it, and the part
             # is kept: it goes back at once to the belt it came from, the one
@@ -720,7 +807,7 @@ def main():
                 timeout=STEP,
             )
             screen.expect(
-                {cleared: Look(empty, outline, None), behind: Look(inked, layout[behind].edge, "right", True)},
+                {cleared: Look(empty, outline, None), behind: Look(PART, layout[behind].edge, None, True)},
                 "right-dragging over a belt with a part on it should clear only that belt and keep the part",
             )
             screen.parts_stay(moved, 2, "a part moved off a cleared belt should wait at the gap with the others")
@@ -735,23 +822,25 @@ def main():
             screen.wait_for_parts(queue, "a part moved off a cleared belt should go on once the belt is laid again")
             screen.wait_until(
                 lambda: screen.looks_now([cleared])[cleared],
-                lambda look: look == Look(inked, outline, "down", True),
+                lambda look: look == Look(PART, outline, None, True),
                 "the belt cleared should be laid again, with the part back on it",
                 timeout=STEP,
             )
             screen.parts_stay(queue, 2, "the parts should queue again behind the belt turned off the route")
 
-            # Turning a belt under a part shows on the crate at each turn. The
-            # part stays put while the belt points nowhere it can go: up, at
-            # a belt pointing back at it, then right, at an empty cell.
+            # Turning a belt under a part shows at each turn: the crate hides
+            # the arrow, but the tick moves to the edge the belt now runs to.
+            # The part stays put while the belt points nowhere it can go: up,
+            # at a belt pointing back at it, then right, at an empty cell.
             for direction in ("up", "right"):
                 screen.right_click(*turned)
                 screen.wait_until(
-                    lambda: screen.looks_now([turned])[turned],
-                    lambda look: look == Look(inked, outline, direction, True),
-                    f"right-clicking a belt under a part should show its arrow pointing {direction} on the crate",
+                    lambda: screen.ticks([turned])[turned],
+                    lambda ticks: ticks == [direction],
+                    f"right-clicking a belt under a part should move its tick to the {direction} edge",
                     timeout=STEP,
                 )
+                screen.parts_stay(queue, 2, f"a part on a belt turned to point {direction} should wait where it is")
 
             # Turn the belt back and they all set off together, the source
             # feeds again, and the route settles back to parts two cells apart.

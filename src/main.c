@@ -8,6 +8,11 @@
 #define GRID_COLS 20
 #define GRID_ROWS 12
 #define CELL_SIZE 40.0
+/* How thick the grid lines are, in pixels. Each is centred on the first pixel
+   of the cells after it, so the thickness is odd to cover whole pixels. */
+#define GRID_LINE 3.0
+/* How far a grid line reaches back from the pixel it is centred on. */
+#define GRID_LINE_REACH ((GRID_LINE - 1) / 2)
 #define NEW_BELT_DIRECTION DIR_RIGHT
 /* The layout the grid starts with, relative to the working directory. */
 #define START_LAYOUT "fixtures/line.txt"
@@ -56,22 +61,23 @@ typedef struct {
     GtkWidget *count_label;
 } App;
 
-/* The grid is one pixel larger than its cells so the closing lines fit. */
+/* The grid is one line larger than its cells so the lines around it fit. */
 static double grid_pixel_width(const Grid *grid)
 {
-    return grid->cols * CELL_SIZE + 1;
+    return grid->cols * CELL_SIZE + GRID_LINE;
 }
 
 static double grid_pixel_height(const Grid *grid)
 {
-    return grid->rows * CELL_SIZE + 1;
+    return grid->rows * CELL_SIZE + GRID_LINE;
 }
 
-/* Top-left corner of the grid, which is centred in the drawing area. */
+/* Top-left corner of the first cell. The grid is centred in the drawing area,
+   and the lines around it reach a little outside its cells. */
 static void grid_origin(GtkWidget *area, const Grid *grid, double *x, double *y)
 {
-    *x = floor((gtk_widget_get_allocated_width(area) - grid_pixel_width(grid)) / 2);
-    *y = floor((gtk_widget_get_allocated_height(area) - grid_pixel_height(grid)) / 2);
+    *x = floor((gtk_widget_get_allocated_width(area) - grid_pixel_width(grid)) / 2) + GRID_LINE_REACH;
+    *y = floor((gtk_widget_get_allocated_height(area) - grid_pixel_height(grid)) / 2) + GRID_LINE_REACH;
 }
 
 /* Finds the grid cell under a point in the drawing area, if there is one. */
@@ -89,9 +95,15 @@ static bool hovered_cell(GtkWidget *area, const App *app, int *col, int *row)
     return app->pointer_inside && cell_at(area, app->grid, app->pointer_x, app->pointer_y, col, row);
 }
 
-/* Half the side of a cell's visible area, which starts one pixel in from the
-   grid lines. */
-#define CELL_HALF ((CELL_SIZE - 1) / 2)
+/* Where a cell's visible area starts, clear of the grid line before it, and
+   half the side of that area. */
+#define CELL_INSET (GRID_LINE_REACH + 1)
+#define CELL_HALF ((CELL_SIZE - GRID_LINE) / 2)
+/* How wide the rail along each side of a belt is. */
+#define RAIL 6.0
+/* Half the side of the crate a part is drawn as, outline and all: it fills a
+   belt from rail to rail. */
+#define CRATE_HALF (CELL_HALF - RAIL)
 
 /* Until the matching cairo_restore, what is drawn as for a belt running right,
    about the origin, comes out in the middle of the cell at (x, y), turned the
@@ -99,47 +111,47 @@ static bool hovered_cell(GtkWidget *area, const App *app, int *col, int *row)
 static void save_and_turn(cairo_t *cr, double x, double y, Direction direction)
 {
     cairo_save(cr);
-    cairo_translate(cr, x + 1 + CELL_HALF, y + 1 + CELL_HALF);
+    cairo_translate(cr, x + CELL_INSET + CELL_HALF, y + CELL_INSET + CELL_HALF);
     cairo_rotate(cr, direction * G_PI / 2);
-}
-
-/* A belt's arrow in the current colour: a shaft, then a head. */
-static void fill_arrow(cairo_t *cr, double x, double y, Direction direction)
-{
-    save_and_turn(cr, x, y, direction);
-    cairo_rectangle(cr, -10.5, -2.5, 13.5, 5);
-    cairo_move_to(cr, 2, -9);
-    cairo_line_to(cr, 12, 0);
-    cairo_line_to(cr, 2, 9);
-    cairo_close_path(cr);
-    cairo_fill(cr);
-    cairo_restore(cr);
 }
 
 static void draw_belt(cairo_t *cr, double x, double y, Direction direction)
 {
-    cairo_set_source_rgb(cr, 0.36, 0.40, 0.46);
+    cairo_set_source_rgb(cr, 0.28, 0.31, 0.36);
     cairo_rectangle(cr, x, y, CELL_SIZE, CELL_SIZE);
     cairo_fill(cr);
 
-    /* Rails along both sides. */
+    /* Rails along both sides. They are lighter than the belt and the floor:
+       dark rails sink into the floor and leave the belt looking narrow. */
     save_and_turn(cr, x, y, direction);
-    cairo_set_source_rgb(cr, 0.25, 0.28, 0.33);
-    cairo_rectangle(cr, -CELL_HALF, -CELL_HALF, 2 * CELL_HALF, 4);
-    cairo_rectangle(cr, -CELL_HALF, CELL_HALF - 4, 2 * CELL_HALF, 4);
+    cairo_set_source_rgb(cr, 0.56, 0.61, 0.68);
+    cairo_rectangle(cr, -CELL_HALF, -CELL_HALF, 2 * CELL_HALF, RAIL);
+    cairo_rectangle(cr, -CELL_HALF, CELL_HALF - RAIL, 2 * CELL_HALF, RAIL);
+    cairo_fill(cr);
+
+    /* The arrow: a shaft, then a head. */
+    cairo_set_source_rgb(cr, 0.88, 0.91, 0.95);
+    cairo_rectangle(cr, -11.5, -3.5, 11.5, 7);
+    cairo_move_to(cr, 0, -10);
+    cairo_line_to(cr, 11, 0);
+    cairo_line_to(cr, 0, 10);
+    cairo_close_path(cr);
+
+    /* A tick at the middle of the edge parts leave by, in from that edge to
+       just short of where a crate reaches: it shows which way the belt runs
+       while a crate hides the arrow. */
+    cairo_rectangle(cr, CRATE_HALF + 1, -1.5, CELL_HALF - CRATE_HALF - 1, 3);
     cairo_fill(cr);
     cairo_restore(cr);
-
-    cairo_set_source_rgb(cr, 0.88, 0.91, 0.95);
-    fill_arrow(cr, x, y, direction);
 }
 
 /* Selects the font for the names on sources and bins. Both get the one size,
-   the largest at which the wider name fits between the hover outline's sides. */
+   the largest at which the wider name fits in a cell with three pixels to spare
+   at each end. */
 static void select_name_font(cairo_t *cr)
 {
     const double largest = 12;
-    const double room = CELL_SIZE - 7;
+    const double room = CELL_SIZE - GRID_LINE - 6;
 
     cairo_select_font_face(cr, "sans-serif", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
     cairo_set_font_size(cr, largest);
@@ -163,7 +175,7 @@ static void draw_named_tile(cairo_t *cr, double x, double y, const char *name, d
     select_name_font(cr);
     cairo_text_extents(cr, name, &extents);
 
-    double centre = (CELL_SIZE + 1) / 2;
+    double centre = CELL_INSET + CELL_HALF;
     cairo_set_source_rgb(cr, 1, 1, 1);
     cairo_move_to(cr, x + centre - extents.width / 2 - extents.x_bearing,
                   y + centre - extents.height / 2 - extents.y_bearing);
@@ -190,29 +202,28 @@ static void draw_tile(cairo_t *cr, double x, double y, Tile tile)
 static void draw_grid_lines(cairo_t *cr, const Grid *grid)
 {
     cairo_set_source_rgb(cr, 0.22, 0.25, 0.29);
-    cairo_set_line_width(cr, 1);
+    cairo_set_line_width(cr, GRID_LINE);
     for (int col = 0; col <= grid->cols; col++) {
-        cairo_move_to(cr, col * CELL_SIZE + 0.5, 0);
-        cairo_line_to(cr, col * CELL_SIZE + 0.5, grid_pixel_height(grid));
+        cairo_move_to(cr, col * CELL_SIZE + 0.5, -GRID_LINE_REACH);
+        cairo_line_to(cr, col * CELL_SIZE + 0.5, grid_pixel_height(grid) - GRID_LINE_REACH);
     }
     for (int row = 0; row <= grid->rows; row++) {
-        cairo_move_to(cr, 0, row * CELL_SIZE + 0.5);
-        cairo_line_to(cr, grid_pixel_width(grid), row * CELL_SIZE + 0.5);
+        cairo_move_to(cr, -GRID_LINE_REACH, row * CELL_SIZE + 0.5);
+        cairo_line_to(cr, grid_pixel_width(grid) - GRID_LINE_REACH, row * CELL_SIZE + 0.5);
     }
     cairo_stroke(cr);
 }
 
 /* A part on a cell: a crate in the middle of it, in a colour nothing else on
-   the grid has. It fills a belt from rail to rail and stays inside the hover
-   outline. A belt's arrow would be hidden under it, so the crate carries the
-   arrow of the belt it is on, in the colour of its own outline: which way a
-   belt points shows, and shows turning, while a part is on it. */
-static void draw_part(cairo_t *cr, double x, double y, Tile under)
+   the grid has. Outline and all, it fills a belt from rail to rail and covers
+   neither, hiding the belt's arrow while it is there. */
+static void draw_part(cairo_t *cr, double x, double y)
 {
-    const double side = 27;
-    const double corner = 5;
-    double left = x + 1 + (CELL_SIZE - 1 - side) / 2;
-    double top = y + 1 + (CELL_SIZE - 1 - side) / 2;
+    const double outline = 2;
+    const double side = 2 * CRATE_HALF - outline;
+    const double corner = 4;
+    double left = x + CELL_INSET + CELL_HALF - side / 2;
+    double top = y + CELL_INSET + CELL_HALF - side / 2;
 
     cairo_new_sub_path(cr);
     cairo_arc(cr, left + side - corner, top + corner, corner, -G_PI / 2, 0);
@@ -224,19 +235,17 @@ static void draw_part(cairo_t *cr, double x, double y, Tile under)
     cairo_set_source_rgb(cr, 0.40, 0.84, 0.47);
     cairo_fill_preserve(cr);
     cairo_set_source_rgb(cr, 0.07, 0.27, 0.12);
-    cairo_set_line_width(cr, 2);
+    cairo_set_line_width(cr, outline);
     cairo_stroke(cr);
-
-    if (under.kind == TILE_BELT)
-        fill_arrow(cr, x, y, under.direction);
 }
 
-/* Sits just inside the cell's grid lines. */
+/* Sits on the grid lines around the cell, just outside it, so that it covers
+   nothing in the cell. */
 static void draw_hover_outline(cairo_t *cr, double x, double y)
 {
     cairo_set_source_rgb(cr, 0.98, 0.75, 0.18);
     cairo_set_line_width(cr, 2);
-    cairo_rectangle(cr, x + 2, y + 2, CELL_SIZE - 3, CELL_SIZE - 3);
+    cairo_rectangle(cr, x + CELL_INSET - 1, y + CELL_INSET - 1, CELL_SIZE - GRID_LINE + 2, CELL_SIZE - GRID_LINE + 2);
     cairo_stroke(cr);
 }
 
@@ -259,7 +268,7 @@ static gboolean on_draw(GtkWidget *area, cairo_t *cr, gpointer user_data)
 
     for (int i = 0; i < app->parts.count; i++) {
         Part part = app->parts.items[i];
-        draw_part(cr, part.col * CELL_SIZE, part.row * CELL_SIZE, grid_get(grid, part.col, part.row));
+        draw_part(cr, part.col * CELL_SIZE, part.row * CELL_SIZE);
     }
 
     int col, row;
