@@ -178,12 +178,12 @@ static void draw_grid_lines(cairo_t *cr, const Grid *grid)
 }
 
 /* A part on a cell: a crate in the middle of it, in a colour nothing else on
-   the grid has. It is just large enough to hide a belt's arrow, rather than
-   leave the ends of one sticking out, and stays inside the hover outline. */
+   the grid has. It fills a belt from rail to rail, hiding the arrow, and
+   stays inside the hover outline. */
 static void draw_part(cairo_t *cr, double x, double y)
 {
-    const double side = 23;
-    const double corner = 4;
+    const double side = 27;
+    const double corner = 5;
     double left = x + 1 + (CELL_SIZE - 1 - side) / 2;
     double top = y + 1 + (CELL_SIZE - 1 - side) / 2;
 
