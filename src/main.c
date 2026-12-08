@@ -518,7 +518,11 @@ static void on_activate(GtkApplication *gtk_app, gpointer user_data)
 
     /* The count has a line of its own above the grid, starting at the top left
        of the window, so that it covers no cell and no part or notice covers
-       it. It is in the colours of the grid's surround. */
+       it. It is in the colours of the grid's surround, and larger and heavier
+       than ordinary text so that it reads at a glance beside the grid. Many
+       fonts have no face heavier than bold, for which weight 800 falls back
+       to bold, so a half-pixel shadow in the text's colour thickens the
+       strokes whatever the font. */
     app->count_label = gtk_label_new(NULL);
     gtk_widget_set_name(app->count_label, "count");
     gtk_label_set_xalign(GTK_LABEL(app->count_label), 0);
@@ -527,7 +531,8 @@ static void on_activate(GtkApplication *gtk_app, gpointer user_data)
     GtkCssProvider *count_style = gtk_css_provider_new();
     gtk_css_provider_load_from_data(count_style,
                                     "#count { background-color: #1c2126; color: #e1e8f2;"
-                                    " padding: 6px 10px; font-weight: bold; }",
+                                    " padding: 6px 10px; font-size: 120%; font-weight: 800;"
+                                    " text-shadow: 0.5px 0 #e1e8f2; }",
                                     -1, NULL);
     gtk_style_context_add_provider(gtk_widget_get_style_context(app->count_label), GTK_STYLE_PROVIDER(count_style),
                                    GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
