@@ -1,0 +1,259 @@
+#include <assert.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "grid.h"
+
+static const Tile BELT_RIGHT = {TILE_BELT, DIR_RIGHT};
+static const Tile BELT_UP = {TILE_BELT, DIR_UP};
+
+/* Checks which cells hold belts against a picture: one string per row, with
+   'B' for a belt and '.' for an empty cell. */
+static void assert_belts(const Grid *grid, const char *const *picture)
+{
+    for (int row = 0; row < grid->rows; row++) {
+        assert((int)strlen(picture[row]) == grid->cols);
+        for (int col = 0; col < grid->cols; col++) {
+            TileKind expected = picture[row][col] == 'B' ? TILE_BELT : TILE_EMPTY;
+            if (grid_get(grid, col, row).kind != expected) {
+                fprintf(stderr, "cell (%d, %d) should be '%c'\n", col, row, picture[row][col]);
+                assert(0);
+            }
+        }
+    }
+}
+
+/* Lays a segment of belts on a fresh 5 x 4 grid and checks the result. */
+static void check_segment(double x0, double y0, double x1, double y1, const char *const *picture)
+{
+    Grid *grid = grid_new(5, 4);
+    grid_fill_segment(grid, x0, y0, x1, y1, BELT_RIGHT);
+    assert_belts(grid, picture);
+    grid_free(grid);
+}
+
+static void test_new_grid_is_empty(void)
+{
+    Grid *grid = grid_new(4, 3);
+    assert(grid);
+    assert(grid->cols == 4 && grid->rows == 3);
+    for (int row = 0; row < 3; row++)
+        for (int col = 0; col < 4; col++)
+            assert(grid_get(grid, col, row).kind == TILE_EMPTY);
+    grid_free(grid);
+}
+
+static void test_rejects_non_positive_size(void)
+{
+    assert(grid_new(0, 3) == NULL);
+    assert(grid_new(4, -1) == NULL);
+}
+
+static void test_placed_belt_stays_and_touches_no_other_cell(void)
+{
+    Grid *grid = grid_new(4, 3);
+    assert(grid_set(grid, 3, 1, BELT_RIGHT));
+    assert(grid_set(grid, 3, 1, BELT_RIGHT));
+
+    for (int row = 0; row < 3; row++) {
+        for (int col = 0; col < 4; col++) {
+            TileKind expected = (col == 3 && row == 1) ? TILE_BELT : TILE_EMPTY;
+            assert(grid_get(grid, col, row).kind == expected);
+        }
+    }
+    grid_free(grid);
+}
+
+static void test_belt_keeps_its_direction(void)
+{
+    Grid *grid = grid_new(4, 3);
+    assert(grid_set(grid, 0, 0, BELT_RIGHT));
+    assert(grid_set(grid, 1, 2, BELT_UP));
+
+    assert(grid_get(grid, 0, 0).kind == TILE_BELT);
+    assert(grid_get(grid, 0, 0).direction == DIR_RIGHT);
+    assert(grid_get(grid, 1, 2).kind == TILE_BELT);
+    assert(grid_get(grid, 1, 2).direction == DIR_UP);
+    grid_free(grid);
+}
+
+static void test_out_of_bounds_is_ignored(void)
+{
+    Grid *grid = grid_new(4, 3);
+    assert(!grid_set(grid, -1, 0, BELT_RIGHT));
+    assert(!grid_set(grid, 4, 0, BELT_RIGHT));
+    assert(!grid_set(grid, 0, -1, BELT_RIGHT));
+    assert(!grid_set(grid, 0, 3, BELT_RIGHT));
+    assert(grid_get(grid, 4, 0).kind == TILE_EMPTY);
+
+    for (int row = 0; row < 3; row++)
+        for (int col = 0; col < 4; col++)
+            assert(grid_get(grid, col, row).kind == TILE_EMPTY);
+    grid_free(grid);
+}
+
+static void test_segment_within_one_cell_sets_that_cell(void)
+{
+    check_segment(2.2, 1.3, 2.9, 1.8, (const char *[]){
+        ".....",
+        "..B..",
+        ".....",
+        ".....",
+    });
+}
+
+static void test_segment_fills_every_cell_between_its_ends(void)
+{
+    const char *row[] = {
+        ".....",
+        ".....",
+        "BBBB.",
+        ".....",
+    };
+    check_segment(0.5, 2.5, 3.5, 2.5, row);
+    check_segment(3.5, 2.5, 0.5, 2.5, row);
+
+    const char *column[] = {
+        "...B.",
+        "...B.",
+        "...B.",
+        "...B.",
+    };
+    check_segment(3.1, 0.9, 3.1, 3.2, column);
+    check_segment(3.1, 3.2, 3.1, 0.9, column);
+}
+
+static void test_diagonal_segment_has_no_diagonal_gaps(void)
+{
+    const char *falling[] = {
+        "BB...",
+        ".BB..",
+        "..BB.",
+        ".....",
+    };
+    check_segment(0.5, 0.5, 3.5, 2.5, falling);
+    check_segment(3.5, 2.5, 0.5, 0.5, falling);
+
+    const char *rising[] = {
+        "....B",
+        "...BB",
+        "..BB.",
+        "..B..",
+    };
+    check_segment(2.5, 3.75, 4.5, 0.25, rising);
+    check_segment(4.5, 0.25, 2.5, 3.75, rising);
+}
+
+static void test_segment_ignores_its_parts_outside_the_grid(void)
+{
+    check_segment(-3.5, 1.5, 1.5, 1.5, (const char *[]){
+        ".....",
+        "BB...",
+        ".....",
+        ".....",
+    });
+    check_segment(3.5, 2.5, 3.5, 40.5, (const char *[]){
+        ".....",
+        ".....",
+        "...B.",
+        "...B.",
+    });
+    check_segment(-2.5, -1.5, 7.5, -1.5, (const char *[]){
+        ".....",
+        ".....",
+        ".....",
+        ".....",
+    });
+}
+
+static void test_segment_leaves_existing_belts_as_they_are(void)
+{
+    Grid *grid = grid_new(5, 4);
+    assert(grid_set(grid, 2, 1, BELT_UP));
+
+    grid_fill_segment(grid, 0.5, 1.5, 4.5, 1.5, BELT_RIGHT);
+
+    assert_belts(grid, (const char *[]){
+        ".....",
+        "BBBBB",
+        ".....",
+        ".....",
+    });
+    for (int col = 0; col < 5; col++)
+        assert(grid_get(grid, col, 1).direction == (col == 2 ? DIR_UP : DIR_RIGHT));
+    grid_free(grid);
+}
+
+static void test_rotating_a_belt_turns_it_clockwise_and_comes_back_round(void)
+{
+    Grid *grid = grid_new(5, 4);
+    assert(grid_set(grid, 1, 2, BELT_RIGHT));
+    assert(grid_set(grid, 3, 2, BELT_RIGHT));
+
+    const Direction turns[] = {DIR_DOWN, DIR_LEFT, DIR_UP, DIR_RIGHT, DIR_DOWN};
+    for (size_t i = 0; i < sizeof turns / sizeof turns[0]; i++) {
+        assert(grid_rotate_belt(grid, 1, 2));
+        assert(grid_get(grid, 1, 2).kind == TILE_BELT);
+        assert(grid_get(grid, 1, 2).direction == turns[i]);
+    }
+    assert(grid_get(grid, 3, 2).direction == DIR_RIGHT);
+    grid_free(grid);
+}
+
+static void test_rotating_where_there_is_no_belt_does_nothing(void)
+{
+    Grid *grid = grid_new(5, 4);
+    assert(!grid_rotate_belt(grid, 1, 2));
+    assert(!grid_rotate_belt(grid, -1, 2));
+    assert(!grid_rotate_belt(grid, 1, 4));
+    assert_belts(grid, (const char *[]){
+        ".....",
+        ".....",
+        ".....",
+        ".....",
+    });
+    grid_free(grid);
+}
+
+static void test_clearing_empties_every_cell(void)
+{
+    Grid *grid = grid_new(5, 4);
+    grid_fill_segment(grid, 0.5, 0.5, 4.5, 3.5, BELT_RIGHT);
+    assert(grid_set(grid, 4, 0, BELT_UP));
+    assert(grid_rotate_belt(grid, 0, 0));
+
+    grid_clear(grid);
+
+    assert_belts(grid, (const char *[]){
+        ".....",
+        ".....",
+        ".....",
+        ".....",
+    });
+
+    /* Nothing of a wiped belt lingers: the cell takes a new belt as given. */
+    grid_fill_segment(grid, 0.5, 0.5, 0.5, 0.5, BELT_RIGHT);
+    assert(grid_get(grid, 0, 0).kind == TILE_BELT);
+    assert(grid_get(grid, 0, 0).direction == DIR_RIGHT);
+    grid_free(grid);
+}
+
+int main(void)
+{
+    test_new_grid_is_empty();
+    test_rejects_non_positive_size();
+    test_placed_belt_stays_and_touches_no_other_cell();
+    test_belt_keeps_its_direction();
+    test_out_of_bounds_is_ignored();
+    test_segment_within_one_cell_sets_that_cell();
+    test_segment_fills_every_cell_between_its_ends();
+    test_diagonal_segment_has_no_diagonal_gaps();
+    test_segment_ignores_its_parts_outside_the_grid();
+    test_segment_leaves_existing_belts_as_they_are();
+    test_rotating_a_belt_turns_it_clockwise_and_comes_back_round();
+    test_rotating_where_there_is_no_belt_does_nothing();
+    test_clearing_empties_every_cell();
+    puts("grid_test: ok");
+    return 0;
+}
