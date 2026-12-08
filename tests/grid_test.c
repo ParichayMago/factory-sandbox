@@ -7,6 +7,8 @@
 
 static const Tile BELT_RIGHT = {TILE_BELT, DIR_RIGHT};
 static const Tile BELT_UP = {TILE_BELT, DIR_UP};
+static const Tile SOURCE = {.kind = TILE_SOURCE};
+static const Tile BIN = {.kind = TILE_BIN};
 
 /* Checks which cells hold belts against a picture: one string per row, with
    'B' for a belt and '.' for an empty cell. */
@@ -216,14 +218,30 @@ static void test_rotating_where_there_is_no_belt_does_nothing(void)
     grid_free(grid);
 }
 
-static void test_clearing_empties_every_cell(void)
+static void test_sources_and_bins_are_not_laid_over_or_turned(void)
+{
+    Grid *grid = grid_new(5, 4);
+    assert(grid_set(grid, 1, 1, SOURCE));
+    assert(grid_set(grid, 3, 1, BIN));
+
+    grid_fill_segment(grid, 0.5, 1.5, 4.5, 1.5, BELT_RIGHT);
+    assert(!grid_rotate_belt(grid, 1, 1));
+    assert(!grid_rotate_belt(grid, 3, 1));
+
+    const TileKind row[] = {TILE_BELT, TILE_SOURCE, TILE_BELT, TILE_BIN, TILE_BELT};
+    for (int col = 0; col < 5; col++)
+        assert(grid_get(grid, col, 1).kind == row[col]);
+    grid_free(grid);
+}
+
+static void test_clearing_belts_empties_their_cells(void)
 {
     Grid *grid = grid_new(5, 4);
     grid_fill_segment(grid, 0.5, 0.5, 4.5, 3.5, BELT_RIGHT);
     assert(grid_set(grid, 4, 0, BELT_UP));
     assert(grid_rotate_belt(grid, 0, 0));
 
-    grid_clear(grid);
+    grid_clear_belts(grid);
 
     assert_belts(grid, (const char *[]){
         ".....",
@@ -236,6 +254,24 @@ static void test_clearing_empties_every_cell(void)
     grid_fill_segment(grid, 0.5, 0.5, 0.5, 0.5, BELT_RIGHT);
     assert(grid_get(grid, 0, 0).kind == TILE_BELT);
     assert(grid_get(grid, 0, 0).direction == DIR_RIGHT);
+    grid_free(grid);
+}
+
+static void test_clearing_belts_keeps_sources_and_bins(void)
+{
+    Grid *grid = grid_new(5, 4);
+    assert(grid_set(grid, 0, 2, SOURCE));
+    assert(grid_set(grid, 4, 2, BIN));
+    grid_fill_segment(grid, 0.5, 2.5, 4.5, 2.5, BELT_RIGHT);
+
+    grid_clear_belts(grid);
+
+    for (int row = 0; row < 4; row++) {
+        for (int col = 0; col < 5; col++) {
+            TileKind expected = row != 2 ? TILE_EMPTY : col == 0 ? TILE_SOURCE : col == 4 ? TILE_BIN : TILE_EMPTY;
+            assert(grid_get(grid, col, row).kind == expected);
+        }
+    }
     grid_free(grid);
 }
 
@@ -253,7 +289,9 @@ int main(void)
     test_segment_leaves_existing_belts_as_they_are();
     test_rotating_a_belt_turns_it_clockwise_and_comes_back_round();
     test_rotating_where_there_is_no_belt_does_nothing();
-    test_clearing_empties_every_cell();
+    test_sources_and_bins_are_not_laid_over_or_turned();
+    test_clearing_belts_empties_their_cells();
+    test_clearing_belts_keeps_sources_and_bins();
     puts("grid_test: ok");
     return 0;
 }

@@ -2,11 +2,17 @@
 #include <math.h>
 
 #include "grid.h"
+#include "layout.h"
 
 #define GRID_COLS 20
-#define GRID_ROWS 15
+#define GRID_ROWS 12
 #define CELL_SIZE 40.0
 #define NEW_BELT_DIRECTION DIR_RIGHT
+/* The layout the grid starts with, relative to the working directory. */
+#define START_LAYOUT "fixtures/line.txt"
+/* What the two ends of a line are marked with on screen. */
+#define SOURCE_NAME "FEED"
+#define BIN_NAME "BIN"
 
 typedef struct {
     Grid *grid;
@@ -18,6 +24,10 @@ typedef struct {
     bool dragging;
     double drag_x;
     double drag_y;
+    /* The banner across the bottom of the window that says why a reload failed,
+       and the label in it. Hidden while there is nothing to say. */
+    GtkWidget *notice;
+    GtkWidget *notice_label;
 } App;
 
 /* The grid is one pixel larger than its cells so the closing lines fit. */
@@ -84,6 +94,59 @@ static void draw_belt(cairo_t *cr, double x, double y, Direction direction)
     cairo_restore(cr);
 }
 
+/* Selects the font for the names on sources and bins. Both get the one size,
+   the largest at which the wider name fits between the hover outline's sides. */
+static void select_name_font(cairo_t *cr)
+{
+    const double largest = 12;
+    const double room = CELL_SIZE - 7;
+
+    cairo_select_font_face(cr, "sans-serif", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
+    cairo_set_font_size(cr, largest);
+
+    cairo_text_extents_t source, bin;
+    cairo_text_extents(cr, SOURCE_NAME, &source);
+    cairo_text_extents(cr, BIN_NAME, &bin);
+    double widest = fmax(source.width, bin.width);
+    if (widest > room)
+        cairo_set_font_size(cr, largest * room / widest);
+}
+
+/* A source or a bin: a tile in its own colour with its name across it. */
+static void draw_named_tile(cairo_t *cr, double x, double y, const char *name, double red, double green, double blue)
+{
+    cairo_set_source_rgb(cr, red, green, blue);
+    cairo_rectangle(cr, x, y, CELL_SIZE, CELL_SIZE);
+    cairo_fill(cr);
+
+    cairo_text_extents_t extents;
+    select_name_font(cr);
+    cairo_text_extents(cr, name, &extents);
+
+    double centre = (CELL_SIZE + 1) / 2;
+    cairo_set_source_rgb(cr, 1, 1, 1);
+    cairo_move_to(cr, x + centre - extents.width / 2 - extents.x_bearing,
+                  y + centre - extents.height / 2 - extents.y_bearing);
+    cairo_show_text(cr, name);
+}
+
+static void draw_tile(cairo_t *cr, double x, double y, Tile tile)
+{
+    switch (tile.kind) {
+    case TILE_EMPTY:
+        break;
+    case TILE_BELT:
+        draw_belt(cr, x, y, tile.direction);
+        break;
+    case TILE_SOURCE:
+        draw_named_tile(cr, x, y, SOURCE_NAME, 0.13, 0.42, 0.74);
+        break;
+    case TILE_BIN:
+        draw_named_tile(cr, x, y, BIN_NAME, 0.76, 0.30, 0.20);
+        break;
+    }
+}
+
 static void draw_grid_lines(cairo_t *cr, const Grid *grid)
 {
     cairo_set_source_rgb(cr, 0.22, 0.25, 0.29);
@@ -120,11 +183,8 @@ static gboolean on_draw(GtkWidget *area, cairo_t *cr, gpointer user_data)
 
     cairo_translate(cr, origin_x, origin_y);
     for (int row = 0; row < grid->rows; row++) {
-        for (int col = 0; col < grid->cols; col++) {
-            Tile tile = grid_get(grid, col, row);
-            if (tile.kind == TILE_BELT)
-                draw_belt(cr, col * CELL_SIZE, row * CELL_SIZE, tile.direction);
-        }
+        for (int col = 0; col < grid->cols; col++)
+            draw_tile(cr, col * CELL_SIZE, row * CELL_SIZE, grid_get(grid, col, row));
     }
     draw_grid_lines(cr, grid);
 
@@ -232,14 +292,90 @@ static gboolean on_pointer_left(GtkWidget *area, GdkEventCrossing *event, gpoint
     return GDK_EVENT_PROPAGATE;
 }
 
+/* Returns a new grid holding the starting layout as its file has it now. If
+   that can't be done, returns NULL and sets *problem to the reason, which the
+   caller frees. */
+static Grid *new_start_grid(gchar **problem)
+{
+    gchar *text = NULL;
+    GError *read_error = NULL;
+    if (!g_file_get_contents(START_LAYOUT, &text, NULL, &read_error)) {
+        *problem = g_strdup(read_error->message);
+        g_error_free(read_error);
+        return NULL;
+    }
+
+    Grid *grid = grid_new(GRID_COLS, GRID_ROWS);
+    char flaw[160];
+    if (!grid) {
+        *problem = g_strdup("there is not enough memory for the grid");
+    } else if (!layout_place(grid, text, flaw, sizeof flaw)) {
+        *problem = g_strdup_printf("in %s, %s", START_LAYOUT, flaw);
+        grid_free(grid);
+        grid = NULL;
+    }
+    g_free(text);
+    return grid;
+}
+
+/* Goes back to the starting layout. If it can't be loaded, whatever has been
+   laid stays and the notice says why, as does the terminal. */
+static void reload_start_layout(App *app)
+{
+    gchar *problem = NULL;
+    Grid *start = new_start_grid(&problem);
+    if (start) {
+        grid_free(app->grid);
+        app->grid = start;
+        gtk_widget_hide(app->notice);
+        return;
+    }
+
+    gchar *message = g_strdup_printf("Could not reload: %s. The grid is unchanged.", problem);
+    g_printerr("%s\n", message);
+    gtk_label_set_text(GTK_LABEL(app->notice_label), message);
+    gtk_widget_show(app->notice);
+    g_free(message);
+    g_free(problem);
+}
+
+/* The notice's only button is the one that closes it. */
+static void on_notice_response(GtkInfoBar *notice, gint response, gpointer user_data)
+{
+    gtk_widget_hide(GTK_WIDGET(notice));
+}
+
+/* Lays the notice across the bottom of the grid, as tall as its text needs at
+   that width. Left to place it, the overlay would make room for the text at
+   its narrowest, and the spare room would keep the pointer from the cells
+   under it. */
+static gboolean on_place_notice(GtkOverlay *overlay, GtkWidget *notice, GdkRectangle *place, gpointer user_data)
+{
+    int minimum, natural;
+    place->x = 0;
+    place->width = gtk_widget_get_allocated_width(GTK_WIDGET(overlay));
+    gtk_widget_get_preferred_height_for_width(notice, place->width, &minimum, &natural);
+    place->height = natural;
+    place->y = gtk_widget_get_allocated_height(GTK_WIDGET(overlay)) - natural;
+    return TRUE;
+}
+
 static gboolean on_key_press(GtkWidget *window, GdkEventKey *event, gpointer user_data)
 {
     App *app = user_data;
 
-    if (event->keyval != GDK_KEY_BackSpace)
+    switch (event->keyval) {
+    case GDK_KEY_BackSpace:
+        grid_clear_belts(app->grid);
+        break;
+    case GDK_KEY_r:
+    case GDK_KEY_R:
+        reload_start_layout(app);
+        break;
+    default:
         return GDK_EVENT_PROPAGATE;
+    }
 
-    grid_clear(app->grid);
     gtk_widget_queue_draw(window);
     return GDK_EVENT_STOP;
 }
@@ -264,15 +400,37 @@ static void on_activate(GtkApplication *gtk_app, gpointer user_data)
     g_signal_connect(area, "enter-notify-event", G_CALLBACK(on_pointer_moved), app);
     g_signal_connect(area, "leave-notify-event", G_CALLBACK(on_pointer_left), app);
 
-    gtk_container_add(GTK_CONTAINER(window), area);
+    /* The notice lies over the bottom of the grid rather than below it, so the
+       window doesn't change size when the notice comes and goes. */
+    app->notice_label = gtk_label_new(NULL);
+    gtk_label_set_line_wrap(GTK_LABEL(app->notice_label), TRUE);
+    gtk_label_set_xalign(GTK_LABEL(app->notice_label), 0);
+    gtk_widget_show(app->notice_label);
+
+    app->notice = gtk_info_bar_new();
+    gtk_info_bar_set_message_type(GTK_INFO_BAR(app->notice), GTK_MESSAGE_ERROR);
+    gtk_info_bar_set_show_close_button(GTK_INFO_BAR(app->notice), TRUE);
+    gtk_container_add(GTK_CONTAINER(gtk_info_bar_get_content_area(GTK_INFO_BAR(app->notice))), app->notice_label);
+    g_signal_connect(app->notice, "response", G_CALLBACK(on_notice_response), NULL);
+    gtk_widget_set_no_show_all(app->notice, TRUE);
+
+    GtkWidget *overlay = gtk_overlay_new();
+    gtk_container_add(GTK_CONTAINER(overlay), area);
+    gtk_overlay_add_overlay(GTK_OVERLAY(overlay), app->notice);
+    g_signal_connect(overlay, "get-child-position", G_CALLBACK(on_place_notice), NULL);
+
+    gtk_container_add(GTK_CONTAINER(window), overlay);
     gtk_widget_show_all(window);
 }
 
 int main(int argc, char **argv)
 {
-    App app = {.grid = grid_new(GRID_COLS, GRID_ROWS)};
+    gchar *problem = NULL;
+    App app = {.grid = new_start_grid(&problem)};
     if (!app.grid) {
-        g_printerr("Could not allocate the grid.\n");
+        g_printerr("Could not load the starting layout: %s.\n", problem);
+        g_printerr("It is read from %s in the directory the app is run in.\n", START_LAYOUT);
+        g_free(problem);
         return 1;
     }
 

@@ -1,6 +1,6 @@
 # Factory automation sandbox
 
-A blank grid is enough to get started. A tiny ASCII layout in fixtures/line.txt gives a conveyor route from a source to a bin.
+The app starts on the tiny ASCII layout in fixtures/line.txt: a conveyor route from a source to a bin.
 
 The Linux desktop environment has GTK 3, Cairo and SDL2 development files. Xvfb and xdotool are installed for headless interaction tests.
 
@@ -10,7 +10,11 @@ The app is C with GTK 3 and Cairo.
 
 ```
 make run    # build and open the window
-make test   # grid unit tests, then a test that drives the real window with mouse and keyboard under Xvfb
+make test   # grid and layout unit tests, then a test that drives the real window with mouse and keyboard under Xvfb
 ```
 
-The window opens on an empty 20 x 15 grid. The cell under the cursor is outlined; left-click to place a belt there, or hold the button and drag to lay a run of them. Every belt has a direction, shown by its arrow. New belts point right; right-click a belt to turn it a quarter turn clockwise. Backspace wipes every belt off the grid.
+The window opens on a 20 x 12 grid with the route from fixtures/line.txt in the middle of it. The blue tile marked FEED is the source, the end that feeds items in, the red tile marked BIN is the end that takes them, and the belts between them point from the one to the other. The app reads the file from the directory it is run in, as `make run` does from here; if the file is missing or malformed it says why and exits.
+
+In the file, the picture is the lines before the first blank line: `S` is the source, `B` the bin, `>` `v` `<` `^` belts carrying items that way, and `.` an empty cell. Every row must be the same width, and the picture can be anything up to the size of the grid. Lines after the blank line are notes.
+
+The cell under the cursor is outlined; left-click to place a belt there, or hold the button and drag to lay a run of them. Every belt has a direction, shown by its arrow. New belts point right; right-click a belt to turn it a quarter turn clockwise. Backspace wipes every belt off the grid, including the route's. The source and the bin stay where they are: belts can't be laid over them and they don't turn. R goes back to the starting layout: it reads fixtures/line.txt again, as the file is at that moment, and replaces everything on the grid with it. If the file can't be used, the grid stays as it is and a notice across the bottom of the window gives the reason, which is also printed in the terminal. The notice lies over the bottom row of the grid until its close button is clicked or a reload works.

@@ -6,6 +6,8 @@
 typedef enum {
     TILE_EMPTY = 0,
     TILE_BELT,
+    TILE_SOURCE, /* where items come onto the line */
+    TILE_BIN,    /* where items leave it */
 } TileKind;
 
 /* Clockwise from right, so each value is its number of quarter turns. */
@@ -18,7 +20,7 @@ typedef enum {
 
 typedef struct {
     TileKind kind;
-    Direction direction; /* which way a belt carries items; unused when empty */
+    Direction direction; /* which way a belt carries items; unused by other kinds */
 } Tile;
 
 typedef struct {
@@ -39,8 +41,8 @@ Tile grid_get(const Grid *grid, int col, int row);
 /* Returns false, changing nothing, if the cell is outside the grid. */
 bool grid_set(Grid *grid, int col, int row, Tile tile);
 
-/* Empties every cell. */
-void grid_clear(Grid *grid);
+/* Empties every cell that holds a belt. Sources and bins stay. */
+void grid_clear_belts(Grid *grid);
 
 /* Puts the tile on every empty cell the straight segment from (x0, y0) to
    (x1, y1) passes through. Cells that already hold something keep it, and

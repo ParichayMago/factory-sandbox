@@ -2,7 +2,6 @@
 
 #include <math.h>
 #include <stdlib.h>
-#include <string.h>
 
 Grid *grid_new(int cols, int rows)
 {
@@ -51,9 +50,13 @@ bool grid_set(Grid *grid, int col, int row, Tile tile)
     return true;
 }
 
-void grid_clear(Grid *grid)
+void grid_clear_belts(Grid *grid)
 {
-    memset(grid->tiles, 0, (size_t)grid->cols * (size_t)grid->rows * sizeof *grid->tiles);
+    size_t count = (size_t)grid->cols * (size_t)grid->rows;
+    for (size_t i = 0; i < count; i++) {
+        if (grid->tiles[i].kind == TILE_BELT)
+            grid->tiles[i] = (Tile){.kind = TILE_EMPTY};
+    }
 }
 
 static void fill_if_empty(Grid *grid, int col, int row, Tile tile)
