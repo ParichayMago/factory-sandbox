@@ -3,7 +3,8 @@
 in fixtures/line.txt, then hovers, clicks, drags and right-clicks cells, wipes
 the belts with Backspace and reloads the layout with R, and checks the screen
 shows the hover outline, the belts, pointing the right way, and the source and
-bin exactly where expected, and a notice when a reload fails."""
+bin exactly where expected, and a notice when a reload fails. Then watches the
+parts the source feeds in step along the belts, one setting off every second."""
 
 import collections
 import os
@@ -29,6 +30,22 @@ COLS, ROWS, CELL = 20, 12, 40
 SOURCE, BIN = (7, 4), (11, 6)
 ROUTE = {(8, 4): "right", (9, 4): "right", (10, 4): "down", (10, 5): "down", (10, 6): "right"}
 BESIDE_THE_ROUTE = [(6, 4), (7, 3), (7, 5), (9, 3), (9, 5), (11, 4), (11, 5), (9, 6), (10, 7), (11, 7), (12, 6)]
+# The cells a part goes through on its way from the source to the bin, in order.
+PATH = [SOURCE, *ROUTE, BIN]
+
+# How long a part stays on each cell, in seconds, how many steps apart parts
+# leave the source, and the colour of the crate a part is drawn as. Must match
+# src/main.c.
+STEP = 0.5
+STEPS_PER_FEED = 2
+PART = (102, 215, 120)
+
+
+def convoy(path, step):
+    """The cells with a part on them this many steps after the first part was
+    fed onto an empty route: every part a step further on each step, and a new
+    one on the source every STEPS_PER_FEED steps."""
+    return sorted(path[at] for at in range(step % STEPS_PER_FEED, min(step, len(path) - 1) + 1, STEPS_PER_FEED))
 
 # How much of the grid's bottom the notice is sure to cover, in pixels.
 NOTICE_STRIP = 30
@@ -88,7 +105,7 @@ class Screen:
 
         return colour
 
-    def looks(self, cells):
+    def looks_now(self, cells):
         """How each cell looks, from one screenshot."""
         colour = self.colours()
 
@@ -100,6 +117,21 @@ class Screen:
             return Look(centre, colour(self.cell_edge(*cell)), arrow)
 
         return {cell: look(cell) for cell in cells}
+
+    def looks(self, cells):
+        """How each cell looks with no part on it. A part hides the middle of
+        the cell it is on, and while there is a route there are always parts
+        on it, so a cell seen under a part is looked at again once the part
+        has stepped off. A part that stays put is left in the look."""
+        looks = self.looks_now(cells)
+        deadline = time.monotonic() + 2 * STEP
+        while time.monotonic() < deadline:
+            covered = [cell for cell in cells if looks[cell].centre == PART]
+            if not covered:
+                break
+            time.sleep(0.1)
+            looks.update((cell, look) for cell, look in self.looks_now(covered).items() if look.centre != PART)
+        return looks
 
     def hover(self, col, row):
         x, y = self.cell_centre(col, row)
@@ -157,8 +189,8 @@ class Screen:
     def leave_window(self):
         run("xdotool", "mousemove", str(self.outside[0]), str(self.outside[1]))
 
-    def wait_until(self, read, predicate, what):
-        deadline = time.monotonic() + TIMEOUT
+    def wait_until(self, read, predicate, what, timeout=TIMEOUT):
+        deadline = time.monotonic() + timeout
         while True:
             seen = read()
             if predicate(seen):
@@ -175,6 +207,49 @@ class Screen:
 
     def expect(self, expected, what):
         self.wait_for(list(expected), lambda looks: looks == expected, f"{what}; expected {expected}")
+
+    def part_cells(self):
+        """Which cells on and beside the route show a part, from one
+        screenshot."""
+        looks = self.looks_now([*PATH, *BESIDE_THE_ROUTE])
+        return sorted(cell for cell, look in looks.items() if look.centre == PART)
+
+    def wait_for_parts(self, cells, what, timeout=TIMEOUT):
+        """Waits until there are parts on exactly these cells."""
+        self.wait_until(self.part_cells, lambda seen: seen == sorted(cells), f"{what}; expected {cells}", timeout)
+
+    def follow_parts(self, frames, what):
+        """Watches the parts, last seen on the cells in the first of these
+        frames, go through the rest. Every frame must be seen in turn with
+        nothing else in between, and each must last about a step."""
+        frames = [sorted(frame) for frame in frames]
+        at, arrivals = 0, []
+        deadline = time.monotonic() + TIMEOUT
+        while at < len(frames) - 1:
+            seen = self.part_cells()
+            if seen == frames[at + 1]:
+                at += 1
+                arrivals.append(time.monotonic())
+            elif seen != frames[at] or time.monotonic() > deadline:
+                sys.exit(f"FAIL: {what}: after parts on {frames[at]} there should be parts on {frames[at + 1]}; "
+                         f"saw them on {seen}")
+            time.sleep(0.05)
+
+        # The first arrival opens the first full step that was watched.
+        steps = len(arrivals) - 1
+        took = arrivals[-1] - arrivals[0]
+        if steps > 0 and not 0.8 * STEP * steps < took < 1.5 * STEP * steps:
+            sys.exit(f"FAIL: {what}: the parts took {took:.2f} s over {steps} steps; each should take {STEP} s")
+
+    def parts_stay(self, cells, steps, what):
+        """Checks there are parts on exactly these cells now, and for this
+        many steps' time from now."""
+        until = time.monotonic() + steps * STEP
+        while time.monotonic() < until:
+            seen = self.part_cells()
+            if seen != sorted(cells):
+                sys.exit(f"FAIL: {what}; expected parts to stay on {cells} but saw them on {seen}")
+            time.sleep(0.1)
 
 
 def check_unusable_layouts_are_reported(workdir):
@@ -455,6 +530,124 @@ def main():
                 {**layout, first: plain, untouched: Look(empty, outline, None)},
                 "R should load the layout once the file is usable again",
             )
+
+            # The source feeds parts in without being asked, one a second,
+            # and each goes a cell at a time along the belts to the bin, which
+            # takes it. So the starting route, running since R put it back,
+            # carries a few parts at once, two cells apart.
+            if PART in (empty, outline, arrow, belt.edge, layout[SOURCE].edge, layout[BIN].edge):
+                sys.exit(f"FAIL: a part should not be the colour of anything else on the grid; it is {PART}")
+            full = len(PATH) - 1
+            screen.wait_for_parts(convoy(PATH, full), "the starting route should fill with parts from the source")
+            screen.follow_parts(
+                [convoy(PATH, full + step) for step in range(7)],
+                "parts should step along the route two cells apart, one leaving the source every second",
+            )
+
+            # Parts follow the belts as they are when they reach them. Turn one
+            # belt to point off the route, and the source holds on to the part
+            # it has just fed in and feeds no more, so that nothing sets off
+            # towards the gap. The parts already on the belts short of the gap
+            # close up behind it, one to a cell, while those past it finish.
+            # The belt is turned as a part appears on the source; should the
+            # click land a step late, there is no part on the source to hold.
+            turned = PATH[4]
+            queues = [sorted([SOURCE, *PATH[3:5]]), sorted(PATH[3:5])]
+            screen.right_click(*turned)
+            queue = screen.wait_until(
+                screen.part_cells,
+                lambda seen: seen in queues,
+                f"with a belt turned off the route, the source should hold its part and the parts on the belts "
+                f"queue behind the gap; expected one of {queues}",
+            )
+            screen.parts_stay(queue, 4, "parts held up by a gap in the route should wait where they are")
+
+            # A part on a belt hides its arrow and nothing else.
+            if screen.looks_now([PATH[3]])[PATH[3]] != Look(PART, layout[PATH[3]].edge, None):
+                sys.exit("FAIL: a part should sit in the middle of the belt it is on")
+
+            # Turn the belt back and they all set off together, the source
+            # feeds again, and the route settles back to parts two cells apart.
+            for _ in range(3):
+                screen.right_click(*turned)
+            moved_up = [PATH[PATH.index(cell) + 1] for cell in queue]
+            screen.follow_parts(
+                [queue, [*moved_up, SOURCE]],
+                "every part held up should set off together once the route is whole, and the source feed again",
+            )
+            screen.wait_for_parts(convoy(PATH, full), "the route should fill with evenly spaced parts again")
+            screen.follow_parts(
+                [convoy(PATH, full + step) for step in range(3)],
+                "parts should step along the mended route two cells apart",
+            )
+
+            # Backspace wipes the parts along with the belts, and with no route
+            # the source feeds nothing in.
+            wiped = {SOURCE: layout[SOURCE], BIN: layout[BIN], **{cell: plain for cell in ROUTE}}
+            screen.press_key("BackSpace")
+            screen.wait_for_parts([], "Backspace should take the parts away with the belts at once", timeout=STEP)
+            screen.expect(
+                {**wiped, turned: Look(empty, outline, None)},
+                "Backspace should leave the source and the bin with nothing between them",
+            )
+            screen.parts_stay([], 3, "the source should feed nothing in while there are no belts")
+
+            # Belts that don't reach the bin are not a route: these run from
+            # the source to the cell above the bin, but the last points past it.
+            above_bin = (BIN[0], BIN[1] - 1)
+            by_hand = [SOURCE, PATH[1], (9, 4), (10, 4), (11, 4), above_bin, BIN]
+            screen.drag(by_hand[1], (11, 4))
+            screen.right_click(11, 4)
+            screen.click(*above_bin)
+            screen.expect(
+                {
+                    **{cell: belt for cell in by_hand[1:4]},
+                    (11, 4): layout[turned],
+                    above_bin: Look(arrow, outline, "right"),
+                    SOURCE: layout[SOURCE],
+                    BIN: layout[BIN],
+                },
+                "belts laid by hand should run from the source to the cell above the bin",
+            )
+            screen.parts_stay([], 3, "the source should feed nothing in while the belts don't reach the bin")
+
+            # Once the last belt points into the bin there is a route, and
+            # parts set off along it by themselves: the first at the next
+            # step, then one a second behind it until the route is full.
+            screen.right_click(*above_bin)
+            screen.wait_for_parts([SOURCE], "the source should feed a part in once a route is laid", timeout=2 * STEP)
+            screen.follow_parts(
+                [convoy(by_hand, step) for step in range(len(by_hand) + 3)],
+                "parts should set off one a second along the route laid by hand",
+            )
+
+            # R clears the parts along with everything else, and the route it
+            # brings back fills up from the source again.
+            screen.press_key("r")
+            screen.wait_until(
+                screen.part_cells,
+                lambda seen: seen in ([], [SOURCE]),
+                "R should clear the parts off the belts at once",
+                timeout=STEP,
+            )
+            screen.wait_for_parts([SOURCE], "the source should feed a part into the route R brought back")
+            screen.follow_parts(
+                [convoy(PATH, step) for step in range(5)],
+                "parts should set off one a second along the route R brought back",
+            )
+            screen.expect(
+                {**layout, above_bin: Look(empty, outline, None), (11, 4): plain},
+                "R should put the starting route back in place of the belts laid by hand",
+            )
+
+            # A layout with no source gets no parts.
+            write_layout(">B\n")
+            screen.press_key("r")
+            screen.expect(
+                {(9, 5): belt, (10, 5): layout[BIN], SOURCE: plain, PATH[1]: plain},
+                "R should load a layout with no source",
+            )
+            screen.parts_stay([], 3, "there should be no parts on a layout with no source")
 
             if app.poll() is not None:
                 sys.exit(f"FAIL: app exited with status {app.returncode}")

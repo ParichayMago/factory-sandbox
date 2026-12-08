@@ -1,0 +1,51 @@
+#ifndef PARTS_H
+#define PARTS_H
+
+#include <stdbool.h>
+
+#include "grid.h"
+
+/* An item travelling the line. It is on exactly one cell and moves a whole
+   cell at a time. */
+typedef struct {
+    int col;
+    int row;
+} Part;
+
+/* The parts on a grid, oldest first. No two are ever on the same cell, so room
+   for one part per cell of the grid is always enough. The caller provides the
+   room: point items at it, set room to how many it holds, and count to 0. */
+typedef struct {
+    Part *items;
+    int count;
+    int room;
+} Parts;
+
+/* Takes every part off the grid. */
+void parts_clear(Parts *parts);
+
+/* Feeds parts in: puts a new part on every source that has a route, which is
+   to say a belt beside it from which the belts as they are would carry a part
+   all the way to a bin, unless the last part fed in there is still on it.
+   Returns whether any part was fed in. */
+bool parts_feed(Parts *parts, const Grid *grid);
+
+/* Moves every part one step, the oldest first, each going by what is under it:
+
+   - a source hands it to a belt beside it that leads to a bin, the first
+     there is looking right, down, left, then up, and holds it for as long as
+     there is none, so that nothing sets off towards a gap;
+   - a belt carries it onto the cell the belt points at, if that is another
+     belt or a bin;
+   - a bin takes it off the grid;
+   - an empty cell drops it off the grid, as when its belt has been wiped.
+
+   A part never moves onto a belt that points straight back at the cell it is
+   on, nor onto a cell another part is on. With nowhere to go it stays where it
+   is, and goes on once there is a way, so parts held up queue one to a cell
+   and set off again together.
+
+   Returns whether any part moved or left the grid. */
+bool parts_step(Parts *parts, const Grid *grid);
+
+#endif

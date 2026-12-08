@@ -3,6 +3,7 @@
 
 #include "grid.h"
 #include "layout.h"
+#include "parts.h"
 
 #define GRID_COLS 20
 #define GRID_ROWS 12
@@ -13,9 +14,23 @@
 /* What the two ends of a line are marked with on screen. */
 #define SOURCE_NAME "FEED"
 #define BIN_NAME "BIN"
+/* How long a part stays on each cell, in milliseconds. Slow enough that the
+   eye can follow it from one cell to the next. */
+#define STEP_MILLISECONDS 500
+/* How many steps apart parts leave a source: one part a second. */
+#define STEPS_PER_FEED 2
 
 typedef struct {
     Grid *grid;
+    /* The parts travelling the line, with room for one on every cell. */
+    Parts parts;
+    Part part_room[GRID_COLS * GRID_ROWS];
+    /* The timer that steps the parts along and feeds more in, and how many
+       steps it is since any were fed in. */
+    guint step_timer;
+    int steps_since_feed;
+    /* The drawing area that shows the grid. */
+    GtkWidget *area;
     /* Where the pointer is in the drawing area, while it is over it. */
     bool pointer_inside;
     double pointer_x;
@@ -162,6 +177,30 @@ static void draw_grid_lines(cairo_t *cr, const Grid *grid)
     cairo_stroke(cr);
 }
 
+/* A part on a cell: a crate in the middle of it, in a colour nothing else on
+   the grid has. It is just large enough to hide a belt's arrow, rather than
+   leave the ends of one sticking out, and stays inside the hover outline. */
+static void draw_part(cairo_t *cr, double x, double y)
+{
+    const double side = 23;
+    const double corner = 4;
+    double left = x + 1 + (CELL_SIZE - 1 - side) / 2;
+    double top = y + 1 + (CELL_SIZE - 1 - side) / 2;
+
+    cairo_new_sub_path(cr);
+    cairo_arc(cr, left + side - corner, top + corner, corner, -G_PI / 2, 0);
+    cairo_arc(cr, left + side - corner, top + side - corner, corner, 0, G_PI / 2);
+    cairo_arc(cr, left + corner, top + side - corner, corner, G_PI / 2, G_PI);
+    cairo_arc(cr, left + corner, top + corner, corner, G_PI, 3 * G_PI / 2);
+    cairo_close_path(cr);
+
+    cairo_set_source_rgb(cr, 0.40, 0.84, 0.47);
+    cairo_fill_preserve(cr);
+    cairo_set_source_rgb(cr, 0.07, 0.27, 0.12);
+    cairo_set_line_width(cr, 2);
+    cairo_stroke(cr);
+}
+
 /* Sits just inside the cell's grid lines. */
 static void draw_hover_outline(cairo_t *cr, double x, double y)
 {
@@ -187,6 +226,9 @@ static gboolean on_draw(GtkWidget *area, cairo_t *cr, gpointer user_data)
             draw_tile(cr, col * CELL_SIZE, row * CELL_SIZE, grid_get(grid, col, row));
     }
     draw_grid_lines(cr, grid);
+
+    for (int i = 0; i < app->parts.count; i++)
+        draw_part(cr, app->parts.items[i].col * CELL_SIZE, app->parts.items[i].row * CELL_SIZE);
 
     int col, row;
     if (hovered_cell(area, app, &col, &row))
@@ -292,6 +334,35 @@ static gboolean on_pointer_left(GtkWidget *area, GdkEventCrossing *event, gpoint
     return GDK_EVENT_PROPAGATE;
 }
 
+/* Runs once every step for as long as the window is up. */
+static gboolean on_step(gpointer user_data)
+{
+    App *app = user_data;
+
+    /* Parts with nowhere to go are stepped all the same, so that they go on
+       as soon as the belts give them a way. */
+    bool changed = parts_step(&app->parts, app->grid);
+
+    /* A feed that is due stays due while there is no route, so the first part
+       sets off in the step after a route is laid. */
+    app->steps_since_feed++;
+    if (app->steps_since_feed >= STEPS_PER_FEED && parts_feed(&app->parts, app->grid)) {
+        app->steps_since_feed = 0;
+        changed = true;
+    }
+
+    if (changed)
+        gtk_widget_queue_draw(app->area);
+    return G_SOURCE_CONTINUE;
+}
+
+/* The step timer redraws the drawing area, so it must not outlive it. */
+static void on_area_destroyed(App *app)
+{
+    g_source_remove(app->step_timer);
+    app->step_timer = 0;
+}
+
 /* Returns a new grid holding the starting layout as its file has it now. If
    that can't be done, returns NULL and sets *problem to the reason, which the
    caller frees. */
@@ -318,8 +389,8 @@ static Grid *new_start_grid(gchar **problem)
     return grid;
 }
 
-/* Goes back to the starting layout. If it can't be loaded, whatever has been
-   laid stays and the notice says why, as does the terminal. */
+/* Goes back to the starting layout, with no parts on it. If it can't be loaded,
+   whatever is on the grid stays and the notice says why, as does the terminal. */
 static void reload_start_layout(App *app)
 {
     gchar *problem = NULL;
@@ -327,6 +398,7 @@ static void reload_start_layout(App *app)
     if (start) {
         grid_free(app->grid);
         app->grid = start;
+        parts_clear(&app->parts);
         gtk_widget_hide(app->notice);
         return;
     }
@@ -367,6 +439,9 @@ static gboolean on_key_press(GtkWidget *window, GdkEventKey *event, gpointer use
     switch (event->keyval) {
     case GDK_KEY_BackSpace:
         grid_clear_belts(app->grid);
+        /* The parts go with the belts, even one on the source, where it
+           would otherwise wait, covering the source's name, for a belt. */
+        parts_clear(&app->parts);
         break;
     case GDK_KEY_r:
     case GDK_KEY_R:
@@ -399,6 +474,9 @@ static void on_activate(GtkApplication *gtk_app, gpointer user_data)
     g_signal_connect(area, "motion-notify-event", G_CALLBACK(on_pointer_moved), app);
     g_signal_connect(area, "enter-notify-event", G_CALLBACK(on_pointer_moved), app);
     g_signal_connect(area, "leave-notify-event", G_CALLBACK(on_pointer_left), app);
+    app->area = area;
+    app->step_timer = g_timeout_add(STEP_MILLISECONDS, on_step, app);
+    g_signal_connect_swapped(area, "destroy", G_CALLBACK(on_area_destroyed), app);
 
     /* The notice lies over the bottom of the grid rather than below it, so the
        window doesn't change size when the notice comes and goes. */
@@ -426,7 +504,8 @@ static void on_activate(GtkApplication *gtk_app, gpointer user_data)
 int main(int argc, char **argv)
 {
     gchar *problem = NULL;
-    App app = {.grid = new_start_grid(&problem)};
+    App app = {.grid = new_start_grid(&problem), .steps_since_feed = STEPS_PER_FEED};
+    app.parts = (Parts){.items = app.part_room, .room = G_N_ELEMENTS(app.part_room)};
     if (!app.grid) {
         g_printerr("Could not load the starting layout: %s.\n", problem);
         g_printerr("It is read from %s in the directory the app is run in.\n", START_LAYOUT);
