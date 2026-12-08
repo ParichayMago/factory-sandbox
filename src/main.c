@@ -146,12 +146,12 @@ static void draw_belt(cairo_t *cr, double x, double y, Direction direction)
 }
 
 /* Selects the font for the names on sources and bins. Both get the one size,
-   the largest at which the wider name fits in a cell with three pixels to spare
+   the largest at which the wider name fits in a cell with two pixels to spare
    at each end. */
 static void select_name_font(cairo_t *cr)
 {
     const double largest = 12;
-    const double room = CELL_SIZE - GRID_LINE - 6;
+    const double room = CELL_SIZE - GRID_LINE - 4;
 
     cairo_select_font_face(cr, "sans-serif", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
     cairo_set_font_size(cr, largest);
