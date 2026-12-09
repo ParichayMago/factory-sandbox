@@ -2,35 +2,44 @@
 
 #include <ctype.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+
+/* What each tile is written as, for reading pictures and for writing them. */
+static const struct {
+    char symbol;
+    Tile tile;
+} SYMBOLS[] = {
+    {'.', {.kind = TILE_EMPTY}},
+    {'S', {.kind = TILE_SOURCE}},
+    {'B', {.kind = TILE_BIN}},
+    {'>', {TILE_BELT, DIR_RIGHT}},
+    {'v', {TILE_BELT, DIR_DOWN}},
+    {'<', {TILE_BELT, DIR_LEFT}},
+    {'^', {TILE_BELT, DIR_UP}},
+};
+#define SYMBOL_COUNT (sizeof SYMBOLS / sizeof SYMBOLS[0])
 
 static bool tile_for(char symbol, Tile *tile)
 {
-    switch (symbol) {
-    case '.':
-        *tile = (Tile){.kind = TILE_EMPTY};
-        return true;
-    case 'S':
-        *tile = (Tile){.kind = TILE_SOURCE};
-        return true;
-    case 'B':
-        *tile = (Tile){.kind = TILE_BIN};
-        return true;
-    case '>':
-        *tile = (Tile){TILE_BELT, DIR_RIGHT};
-        return true;
-    case 'v':
-        *tile = (Tile){TILE_BELT, DIR_DOWN};
-        return true;
-    case '<':
-        *tile = (Tile){TILE_BELT, DIR_LEFT};
-        return true;
-    case '^':
-        *tile = (Tile){TILE_BELT, DIR_UP};
-        return true;
-    default:
-        return false;
+    for (size_t i = 0; i < SYMBOL_COUNT; i++) {
+        if (SYMBOLS[i].symbol == symbol) {
+            *tile = SYMBOLS[i].tile;
+            return true;
+        }
     }
+    return false;
+}
+
+static char symbol_for(Tile tile)
+{
+    for (size_t i = 0; i < SYMBOL_COUNT; i++) {
+        /* Only a belt's direction means anything. */
+        if (SYMBOLS[i].tile.kind == tile.kind &&
+            (tile.kind != TILE_BELT || SYMBOLS[i].tile.direction == tile.direction))
+            return SYMBOLS[i].symbol;
+    }
+    return '.';
 }
 
 /* How many cells the line starting here holds: its length without the line
@@ -98,4 +107,58 @@ bool layout_place(Grid *grid, const char *text, char *error, size_t error_size)
         }
     }
     return true;
+}
+
+/* Along one side of a grid this many cells long, with something on the cells
+   from first to last: where the shortest stretch starts that covers those
+   cells and is where layout_place puts a picture of its length, and how long
+   it is. layout_place leaves as many cells before a picture as after it, or
+   one fewer. */
+static void middle_stretch(int size, int first, int last, int *start, int *length)
+{
+    int after = size - 1 - last;
+    int before = first < after ? first : after;
+    *start = before;
+    *length = size - 2 * before - (after > before ? 1 : 0);
+}
+
+char *layout_picture(const Grid *grid)
+{
+    /* The cells that hold something lie within these rows and columns. With
+       nothing on the grid, the picture is of the cell layout_place puts a
+       single cell on. */
+    int first_col = (grid->cols - 1) / 2, last_col = first_col;
+    int first_row = (grid->rows - 1) / 2, last_row = first_row;
+    bool found = false;
+    for (int row = 0; row < grid->rows; row++) {
+        for (int col = 0; col < grid->cols; col++) {
+            if (grid_get(grid, col, row).kind == TILE_EMPTY)
+                continue;
+            if (!found || col < first_col)
+                first_col = col;
+            if (!found || col > last_col)
+                last_col = col;
+            if (!found)
+                first_row = row;
+            last_row = row;
+            found = true;
+        }
+    }
+
+    int left, top, cols, rows;
+    middle_stretch(grid->cols, first_col, last_col, &left, &cols);
+    middle_stretch(grid->rows, first_row, last_row, &top, &rows);
+
+    char *picture = malloc((size_t)rows * ((size_t)cols + 1) + 1);
+    if (!picture)
+        return NULL;
+
+    char *end = picture;
+    for (int row = 0; row < rows; row++) {
+        for (int col = 0; col < cols; col++)
+            *end++ = symbol_for(grid_get(grid, left + col, top + row));
+        *end++ = '\n';
+    }
+    *end = '\0';
+    return picture;
 }

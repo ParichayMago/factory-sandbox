@@ -1,5 +1,7 @@
 #include "parts.h"
 
+#include <stdlib.h>
+
 static const int COL_STEP[] = {[DIR_RIGHT] = 1, [DIR_DOWN] = 0, [DIR_LEFT] = -1, [DIR_UP] = 0};
 static const int ROW_STEP[] = {[DIR_RIGHT] = 0, [DIR_DOWN] = 1, [DIR_LEFT] = 0, [DIR_UP] = -1};
 
@@ -80,57 +82,135 @@ void parts_clear(Parts *parts, const Grid *grid)
     parts->count = 0;
 }
 
-/* Finds the belt a part last stepped from, if it stepped from one that is
-   still a belt and none of count parts is on it. */
-static bool free_belt_behind(const Grid *grid, const Part *items, int count, Part part, Part *belt)
+/* Finds the places parts could come to a belt from: each belt that carries
+   parts onto it and each source beside it. Returns how many there are. */
+static int ways_back(const Grid *grid, Part belt, Part from[4])
 {
-    if (part.back_col == 0 && part.back_row == 0)
-        return false;
-
-    *belt = (Part){.col = part.col + part.back_col, .row = part.row + part.back_row};
-    return grid_get(grid, belt->col, belt->row).kind == TILE_BELT && !any_on(items, count, *belt);
+    int count = 0;
+    for (int direction = DIR_RIGHT; direction <= DIR_UP; direction++) {
+        Part behind = {.col = belt.col - COL_STEP[direction], .row = belt.row - ROW_STEP[direction]}, to;
+        Tile tile = grid_get(grid, behind.col, behind.row);
+        bool sends_this_way = tile.kind == TILE_SOURCE ||
+                              (tile.kind == TILE_BELT && tile.direction == (Direction)direction);
+        if (sends_this_way && way_towards(grid, behind, (Direction)direction, false, &to))
+            from[count++] = behind;
+    }
+    return count;
 }
 
-/* Finds the belt nearest a cell that none of count parts is on, if there is
-   one. Scanning row by row and keeping the first of those equally near
-   settles which it is. */
-static bool nearest_free_belt(const Grid *grid, const Part *items, int count, Part from, Part *belt)
+static int index_of(const Grid *grid, Part cell)
 {
-    bool found = false;
-    long nearest = 0;
-    for (int row = 0; row < grid->rows; row++) {
-        for (int col = 0; col < grid->cols; col++) {
-            Part cell = {.col = col, .row = row};
-            long across = col - from.col, down = row - from.row;
-            long distance = across * across + down * down;
-            if (grid_get(grid, col, row).kind != TILE_BELT || (found && distance >= nearest) ||
-                any_on(items, count, cell))
+    return cell.row * grid->cols + cell.col;
+}
+
+static Part cell_at(const Grid *grid, int index)
+{
+    return (Part){.col = index % grid->cols, .row = index / grid->cols};
+}
+
+/* Whether a cell can have a part moved back to it: it is a belt or a source
+   and no part is on it. */
+static bool has_room(const Parts *parts, const Grid *grid, Part cell)
+{
+    TileKind kind = grid_get(grid, cell.col, cell.row).kind;
+    return (kind == TILE_BELT || kind == TILE_SOURCE) && !any_on(parts->items, parts->count, cell);
+}
+
+/* Finds the nearest place behind a stranded part that has room for a part,
+   going back cell by cell from the part's own by the belts as they were
+   before. Returns the index of its cell, or -1 if there is none. For that
+   cell and every cell gone over to reach it, nearer[] is left holding the
+   index of the cell it was reached from, one nearer the part.
+
+   nearer[] and queue[] each have room for an index for every cell. */
+static int room_behind(const Parts *parts, const Grid *before, const Grid *grid, Part part, int *nearer, int *queue)
+{
+    int cells = grid->cols * grid->rows;
+    for (int i = 0; i < cells; i++)
+        nearer[i] = -1;
+
+    int start = index_of(grid, part);
+    nearer[start] = start;
+    queue[0] = start;
+    for (int next = 0, end = 1; next < end; next++) {
+        Part from[4];
+        int count = ways_back(before, cell_at(grid, queue[next]), from);
+
+        /* The cell the part came from goes first of those behind its own. */
+        for (int i = 1; i < count && queue[next] == start; i++) {
+            if (from[i].col == part.col + part.back_col && from[i].row == part.row + part.back_row) {
+                Part came_from = from[i];
+                from[i] = from[0];
+                from[0] = came_from;
+            }
+        }
+
+        for (int i = 0; i < count; i++) {
+            int index = index_of(grid, from[i]);
+            if (nearer[index] != -1)
                 continue;
-            *belt = cell;
-            nearest = distance;
-            found = true;
+            nearer[index] = queue[next];
+            if (has_room(parts, grid, from[i]))
+                return index;
+            queue[end++] = index;
         }
     }
-    return found;
+    return -1;
 }
 
-bool parts_move_stranded(Parts *parts, const Grid *grid)
+/* Moves the parts on the way from a stranded part to the room found behind
+   it each one place back, the furthest first, into the place the part before
+   it has left, and the stranded part into the last. If another stranded part
+   is on the way, on a cleared belt, that one gets the last place instead, so
+   that it stays behind the part it was behind. Returns whether the stranded
+   part itself was moved. */
+static bool move_back(Parts *parts, const Grid *grid, Part *stranded, int room, const int *nearer)
 {
-    bool changed = false;
+    int start = index_of(grid, *stranded);
+    Part free_place = cell_at(grid, room);
+    for (int index = nearer[room]; index != start; index = nearer[index]) {
+        Part cell = cell_at(grid, index);
+        for (int i = 0; i < parts->count; i++) {
+            Part *queued = &parts->items[i];
+            if (queued->col != cell.col || queued->row != cell.row)
+                continue;
+            *queued = free_place;
+            if (grid_get(grid, cell.col, cell.row).kind == TILE_EMPTY)
+                return false;
+            free_place = cell;
+            break;
+        }
+    }
+    *stranded = free_place;
+    return true;
+}
 
-    /* Each stranded part moves where it is in the list, so the parts stay
-       oldest first. One that has yet to move, or has nowhere to, is on no
-       belt, so it keeps no belt from another. */
+bool parts_move_stranded(Parts *parts, const Grid *before, const Grid *grid)
+{
+    /* Two lists with an index for every cell, for finding the way back.
+       Without the memory for them the stranded parts have no way back, and
+       go. */
+    int *scratch = NULL;
+    size_t cells = (size_t)grid->cols * (size_t)grid->rows;
+
+    /* A part that has yet to move, or has nowhere to, is on no belt, so it
+       keeps no place from another. */
     for (int i = 0; i < parts->count; i++) {
         Part *part = &parts->items[i];
-        if (grid_get(grid, part->col, part->row).kind == TILE_EMPTY) {
-            Part belt;
-            if (free_belt_behind(grid, parts->items, parts->count, *part, &belt) ||
-                nearest_free_belt(grid, parts->items, parts->count, *part, &belt))
-                *part = belt;
-            changed = true;
-        }
+        if (grid_get(grid, part->col, part->row).kind != TILE_EMPTY)
+            continue;
+        if (!scratch && !(scratch = malloc(2 * cells * sizeof *scratch)))
+            break;
+
+        /* Room that goes to a stranded part behind this one leaves this one
+           to look again. */
+        int room;
+        do {
+            room = room_behind(parts, before, grid, *part, scratch, scratch + cells);
+        } while (room != -1 && !move_back(parts, grid, part, room, scratch));
     }
+    bool changed = scratch != NULL;
+    free(scratch);
 
     /* Those still stranded leave the grid, the rest packed down over them. */
     int kept = 0;
@@ -139,6 +219,7 @@ bool parts_move_stranded(Parts *parts, const Grid *grid)
         if (grid_get(grid, part.col, part.row).kind != TILE_EMPTY)
             parts->items[kept++] = part;
     }
+    changed = changed || kept != parts->count;
     parts->count = kept;
     return changed;
 }

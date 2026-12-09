@@ -12,7 +12,7 @@ typedef struct {
     int row;
     /* How far across and down from the cell it is on is the cell it last
        stepped from. Both are 0 for a part that has not stepped since it was
-       fed in, or since it was moved off a cleared belt. */
+       fed in, or since it was moved back from a cleared belt. */
     int back_col;
     int back_row;
 } Part;
@@ -35,14 +35,21 @@ typedef struct {
 void parts_clear(Parts *parts, const Grid *grid);
 
 /* Moves every part that is on an empty cell, as when the belt under it has
-   been cleared, onto a belt that has no part on it, the oldest first. A part
-   goes back to the belt it last stepped from, if that is still a belt and
-   free, rather than on past the gap. Failing that it goes to the nearest:
-   nearest is in a straight line from cell to cell, and of belts equally near
-   it is the one in the higher row, then the one further left. A part for
-   which no belt is free goes off the grid, uncounted. The other parts stay as
-   they are. Returns whether any part was moved or taken off. */
-bool parts_move_stranded(Parts *parts, const Grid *grid);
+   been cleared, back behind the gap, so that none goes on past it. before is
+   the grid as it was with the cleared belts still on it.
+
+   Behind a cell are the places a part could have come to it from by the belts
+   as they were: each belt that carried parts onto it and each source beside
+   it, then whatever is behind those belts, and so on back. A stranded part
+   goes to the nearest of these, counting cell by cell back from its own, that
+   is still a belt, or is a source, and has no part on it. The belt it last
+   stepped from is the first it tries. The parts on the places it passes over,
+   which are queued behind it, each move one place back along the same way to
+   make room, so the parts keep their order and set off together when the gap
+   is closed. A part with no room behind it, every place there being taken or
+   cleared, goes off the grid, uncounted. The other parts stay as they are.
+   Returns whether any part was moved or taken off. */
+bool parts_move_stranded(Parts *parts, const Grid *before, const Grid *grid);
 
 /* Feeds parts in: puts a new part on every source that has a route, which is
    to say a belt beside it from which the belts as they are would carry a part

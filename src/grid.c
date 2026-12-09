@@ -2,6 +2,7 @@
 
 #include <math.h>
 #include <stdlib.h>
+#include <string.h>
 
 Grid *grid_new(int cols, int rows)
 {
@@ -28,6 +29,14 @@ void grid_free(Grid *grid)
         return;
     free(grid->tiles);
     free(grid);
+}
+
+Grid *grid_copy(const Grid *grid)
+{
+    Grid *copy = grid_new(grid->cols, grid->rows);
+    if (copy)
+        memcpy(copy->tiles, grid->tiles, (size_t)grid->cols * (size_t)grid->rows * sizeof *grid->tiles);
+    return copy;
 }
 
 bool grid_contains(const Grid *grid, int col, int row)

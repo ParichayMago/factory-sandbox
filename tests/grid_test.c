@@ -52,6 +52,32 @@ static void test_rejects_non_positive_size(void)
     assert(grid_new(4, -1) == NULL);
 }
 
+static void test_copy_holds_the_same_tiles_and_is_a_grid_of_its_own(void)
+{
+    Grid *grid = grid_new(4, 3);
+    assert(grid_set(grid, 0, 0, SOURCE));
+    assert(grid_set(grid, 2, 1, BELT_UP));
+    assert(grid_set(grid, 3, 2, BIN));
+
+    Grid *copy = grid_copy(grid);
+    assert(copy && copy != grid && copy->tiles != grid->tiles);
+    assert(copy->cols == 4 && copy->rows == 3);
+    for (int row = 0; row < 3; row++) {
+        for (int col = 0; col < 4; col++) {
+            assert(grid_get(copy, col, row).kind == grid_get(grid, col, row).kind);
+            assert(grid_get(copy, col, row).direction == grid_get(grid, col, row).direction);
+        }
+    }
+
+    /* Neither changes with the other. */
+    assert(grid_set(grid, 2, 1, BELT_RIGHT));
+    assert(grid_set(copy, 1, 1, BELT_RIGHT));
+    assert(grid_get(copy, 2, 1).direction == DIR_UP);
+    assert(grid_get(grid, 1, 1).kind == TILE_EMPTY);
+    grid_free(copy);
+    grid_free(grid);
+}
+
 static void test_placed_belt_stays_and_touches_no_other_cell(void)
 {
     Grid *grid = grid_new(4, 3);
@@ -365,6 +391,7 @@ int main(void)
 {
     test_new_grid_is_empty();
     test_rejects_non_positive_size();
+    test_copy_holds_the_same_tiles_and_is_a_grid_of_its_own();
     test_placed_belt_stays_and_touches_no_other_cell();
     test_belt_keeps_its_direction();
     test_out_of_bounds_is_ignored();

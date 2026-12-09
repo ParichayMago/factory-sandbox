@@ -1,5 +1,9 @@
 #include <gtk/gtk.h>
+#include <errno.h>
 #include <math.h>
+#include <stdarg.h>
+#include <stdlib.h>
+#include <string.h>
 
 #include "grid.h"
 #include "layout.h"
@@ -14,16 +18,31 @@
 /* How far a grid line reaches back from the pixel it is centred on. */
 #define GRID_LINE_REACH ((GRID_LINE - 1) / 2)
 #define NEW_BELT_DIRECTION DIR_RIGHT
-/* The layout the grid starts with, relative to the working directory. */
+/* The layout the grid starts with until one has been saved, relative to the
+   working directory. */
 #define START_LAYOUT "fixtures/line.txt"
+/* Where the file a layout was last saved to is noted from one run of the app
+   to the next: this folder in the user's folder for programs' state, and the
+   file in it that holds the path of the file saved to and nothing else. */
+#define STATE_FOLDER "factory-sandbox"
+#define LAST_SAVED_NOTE "last-saved"
+/* The name offered for the first layout saved. */
+#define SAVED_LAYOUT_NAME "layout.txt"
 /* What the two ends of a line are marked with on screen. */
 #define SOURCE_NAME "FEED"
 #define BIN_NAME "BIN"
+/* The titles of the file choosers a layout is saved and opened with. */
+#define SAVE_TITLE "Save Layout"
+#define OPEN_TITLE "Open Layout"
 /* How long a part stays on each cell, in milliseconds. Slow enough that the
    eye can follow it from one cell to the next. */
 #define STEP_MILLISECONDS 500
 /* How many steps apart parts leave a source: one part a second. */
 #define STEPS_PER_FEED 2
+/* How long the line that says a layout has been saved stays up, in
+   milliseconds: long enough to read and no longer, as it lies over the
+   bottom row of the grid. */
+#define SAVED_LINE_MILLISECONDS 4000
 
 typedef struct {
     Grid *grid;
@@ -53,12 +72,24 @@ typedef struct {
     bool clearing_dragged;
     double clear_x;
     double clear_y;
-    /* The banner across the bottom of the grid that says why a reload failed,
-       and the label in it. Hidden while there is nothing to say. */
+    /* The banner across the bottom of the grid that says why a reload, a save
+       or an open failed, or that a layout has been saved, and the label in
+       it. Hidden while there is nothing to say. And the timer that takes it
+       down when what it says is only that a layout has been saved, while
+       that is up. */
     GtkWidget *notice;
     GtkWidget *notice_label;
+    guint notice_timer;
     /* The line above the grid that says how many parts the bins have taken. */
     GtkWidget *count_label;
+    /* The file a layout was last saved to, in this run of the app or one
+       before it, if one ever has been. It is the layout the app starts on and
+       goes back to, where the next save offers to go and the file offered to
+       open. */
+    gchar *saved_path;
+    /* Why the layout last saved couldn't be started on, if it couldn't, until
+       the window is up to say so. */
+    gchar *start_problem;
 } App;
 
 /* The grid is one line larger than its cells so the lines around it fit. */
@@ -314,12 +345,16 @@ static void clear_belts(GtkWidget *area, App *app, double x, double y)
     app->clearing_dragged = true;
     app->clear_x = x;
     app->clear_y = y;
+    Grid *before = grid_copy(app->grid);
     if (grid_clear_segment(app->grid, from_x, from_y, to_x, to_y)) {
-        /* The parts on those belts are kept: each moves to the nearest belt
-           still standing, and may move again as the drag clears that one. */
-        parts_move_stranded(&app->parts, app->grid);
+        /* The parts on those belts are kept: each moves back behind the gap,
+           by the belts as they were before, and may move again as the drag
+           clears the belt it is moved to. Without the memory to keep the
+           belts as they were, nothing is behind the gap, and the parts go. */
+        parts_move_stranded(&app->parts, before ? before : app->grid, app->grid);
         gtk_widget_queue_draw(area);
     }
+    grid_free(before);
 }
 
 static gboolean on_button_press(GtkWidget *area, GdkEventButton *event, gpointer user_data)
@@ -463,21 +498,26 @@ static gboolean on_step(gpointer user_data)
     return G_SOURCE_CONTINUE;
 }
 
-/* The step timer redraws the drawing area, so it must not outlive it. */
+/* The step timer redraws the drawing area, so it must not outlive it. Nor
+   must the timer that takes the notice down outlive the notice, which goes
+   when the area does. */
 static void on_area_destroyed(App *app)
 {
     g_source_remove(app->step_timer);
     app->step_timer = 0;
+    if (app->notice_timer)
+        g_source_remove(app->notice_timer);
+    app->notice_timer = 0;
 }
 
-/* Returns a new grid holding the starting layout as its file has it now. If
+/* Returns a new grid holding the layout in a file as the file has it now. If
    that can't be done, returns NULL and sets *problem to the reason, which the
    caller frees. */
-static Grid *new_start_grid(gchar **problem)
+static Grid *new_grid_from(const char *path, gchar **problem)
 {
     gchar *text = NULL;
     GError *read_error = NULL;
-    if (!g_file_get_contents(START_LAYOUT, &text, NULL, &read_error)) {
+    if (!g_file_get_contents(path, &text, NULL, &read_error)) {
         *problem = g_strdup(read_error->message);
         g_error_free(read_error);
         return NULL;
@@ -488,7 +528,9 @@ static Grid *new_start_grid(gchar **problem)
     if (!grid) {
         *problem = g_strdup("there is not enough memory for the grid");
     } else if (!layout_place(grid, text, flaw, sizeof flaw)) {
-        *problem = g_strdup_printf("in %s, %s", START_LAYOUT, flaw);
+        gchar *name = g_filename_display_name(path);
+        *problem = g_strdup_printf("in %s, %s", name, flaw);
+        g_free(name);
         grid_free(grid);
         grid = NULL;
     }
@@ -496,24 +538,127 @@ static Grid *new_start_grid(gchar **problem)
     return grid;
 }
 
-/* Goes back to the starting layout, with no parts on it. If it can't be
-   loaded, whatever is on the grid stays and the notice says why, as does the
-   terminal. The count of parts binned starts again from none either way. */
-static void reload_start_layout(App *app)
+/* Takes the notice down, if it is up. */
+static void hide_notice(App *app)
+{
+    if (app->notice_timer)
+        g_source_remove(app->notice_timer);
+    app->notice_timer = 0;
+    gtk_widget_hide(app->notice);
+}
+
+/* Puts the notice up across the bottom of the grid with this to say, in
+   place of whatever it said, to stay until it is taken down. */
+static void put_up_notice(App *app, GtkMessageType type, const char *text)
+{
+    hide_notice(app);
+    gtk_info_bar_set_message_type(GTK_INFO_BAR(app->notice), type);
+    gtk_label_set_text(GTK_LABEL(app->notice_label), text);
+    gtk_widget_show(app->notice);
+}
+
+/* Puts up the notice to say what couldn't be done and why, which the terminal
+   is told too. */
+static void show_notice(App *app, const char *format, ...) G_GNUC_PRINTF(2, 3);
+
+static void show_notice(App *app, const char *format, ...)
+{
+    va_list args;
+    va_start(args, format);
+    gchar *message = g_strdup_vprintf(format, args);
+    va_end(args);
+
+    g_printerr("%s\n", message);
+    put_up_notice(app, GTK_MESSAGE_ERROR, message);
+    g_free(message);
+}
+
+static gboolean on_saved_line_timed_out(gpointer user_data)
+{
+    App *app = user_data;
+    app->notice_timer = 0;
+    hide_notice(app);
+    return G_SOURCE_REMOVE;
+}
+
+/* Puts up the notice to say, in a line, that the layout has been saved to a
+   file. Nothing is wrong, so it is put up as information, which a theme may
+   show differently from a failure, and it goes by itself after a moment. */
+static void show_saved(App *app, const char *path)
+{
+    gchar *name = g_filename_display_basename(path);
+    gchar *message = g_strdup_printf("Saved to %s.", name);
+    put_up_notice(app, GTK_MESSAGE_INFO, message);
+    app->notice_timer = g_timeout_add(SAVED_LINE_MILLISECONDS, on_saved_line_timed_out, app);
+    g_free(message);
+    g_free(name);
+}
+
+/* Puts a grid in place of the one in the window, with no parts on it. A
+   notice up is about the grid this replaces, so it goes. */
+static void replace_grid(App *app, Grid *grid)
+{
+    parts_clear(&app->parts, app->grid);
+    grid_free(app->grid);
+    app->grid = grid;
+    hide_notice(app);
+    gtk_widget_queue_draw(app->area);
+}
+
+/* Returns the file a layout was last saved to in any run of the app, which
+   the caller frees, or NULL if none has been. */
+static gchar *last_saved_path(void)
+{
+    gchar *note = g_build_filename(g_get_user_state_dir(), STATE_FOLDER, LAST_SAVED_NOTE, NULL);
+    gchar *path = NULL;
+    GError *read_error = NULL;
+    if (!g_file_get_contents(note, &path, NULL, &read_error)) {
+        /* No note is what there is until a layout has been saved. */
+        if (!g_error_matches(read_error, G_FILE_ERROR, G_FILE_ERROR_NOENT))
+            g_printerr("Could not tell which layout was last saved: %s.\n", read_error->message);
+        g_error_free(read_error);
+    } else if (!*path) {
+        g_free(path);
+        path = NULL;
+    }
+    g_free(note);
+    return path;
+}
+
+/* Notes the file a layout has been saved to for the next run of the app. If
+   that can't be done, returns false and sets *problem to the reason, which
+   the caller frees. */
+static bool note_last_saved(const char *path, gchar **problem)
+{
+    gchar *folder = g_build_filename(g_get_user_state_dir(), STATE_FOLDER, NULL);
+    gchar *note = g_build_filename(folder, LAST_SAVED_NOTE, NULL);
+    GError *write_error = NULL;
+    bool noted = true;
+    if (g_mkdir_with_parents(folder, 0700) != 0) {
+        *problem = g_strdup_printf("%s: %s", folder, g_strerror(errno));
+        noted = false;
+    } else if (!g_file_set_contents(note, path, -1, &write_error)) {
+        *problem = g_strdup(write_error->message);
+        g_error_free(write_error);
+        noted = false;
+    }
+    g_free(note);
+    g_free(folder);
+    return noted;
+}
+
+/* Goes back to the layout last saved, as its file has it now, or to the
+   starting layout if none has been saved, with no parts on it. If it can't
+   be loaded, whatever is on the grid stays and the notice says why, as does
+   the terminal. The count of parts binned starts again from none either way. */
+static void reload_layout(App *app)
 {
     gchar *problem = NULL;
-    Grid *start = new_start_grid(&problem);
+    Grid *start = new_grid_from(app->saved_path ? app->saved_path : START_LAYOUT, &problem);
     if (start) {
-        parts_clear(&app->parts, app->grid);
-        grid_free(app->grid);
-        app->grid = start;
-        gtk_widget_hide(app->notice);
+        replace_grid(app, start);
     } else {
-        gchar *message = g_strdup_printf("Could not reload: %s. The grid is unchanged.", problem);
-        g_printerr("%s\n", message);
-        gtk_label_set_text(GTK_LABEL(app->notice_label), message);
-        gtk_widget_show(app->notice);
-        g_free(message);
+        show_notice(app, "Could not reload: %s. The grid is unchanged.", problem);
         g_free(problem);
     }
 
@@ -521,10 +666,171 @@ static void reload_start_layout(App *app)
     show_count(app);
 }
 
+/* Writes the layout on the grid to a file as a picture of the kind the
+   starting layout is read from, in place of whatever the file held. Parts are
+   no part of a layout, so none are written. If that can't be done, returns
+   false and sets *problem to the reason, which the caller frees. */
+static bool save_layout(const Grid *grid, const char *path, gchar **problem)
+{
+    char *picture = layout_picture(grid);
+    if (!picture) {
+        *problem = g_strdup("there is not enough memory for the layout");
+        return false;
+    }
+
+    GFile *file = g_file_new_for_path(path);
+    GError *write_error = NULL;
+    bool saved = g_file_replace_contents(file, picture, strlen(picture), NULL, FALSE, G_FILE_CREATE_NONE, NULL, NULL,
+                                         &write_error);
+    if (!saved) {
+        *problem = g_strdup(write_error->message);
+        g_error_free(write_error);
+    }
+    g_object_unref(file);
+    free(picture);
+    return saved;
+}
+
+/* The file a chooser was answered with, or NULL, with *problem set to the
+   reason, if it isn't one that can be read or written here. The caller frees
+   whichever it gets. */
+static gchar *chosen_file(GtkDialog *chooser, gchar **problem)
+{
+    gchar *path = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(chooser));
+    if (!path)
+        *problem = g_strdup("that is not a file on this computer");
+    return path;
+}
+
+/* The file chooser for saving has been answered, and goes. With a file
+   chosen, the layout is saved to it and the file noted for the app to start
+   on next time, and the notice says for a moment that it has been saved, in
+   place of whatever it said. If it can't be saved, or the file can't be
+   noted, the notice says why, as does the terminal: the chooser lies over
+   the window, so it doesn't stay up. */
+static void on_save_response(GtkDialog *chooser, gint response, gpointer user_data)
+{
+    App *app = user_data;
+
+    if (response == GTK_RESPONSE_ACCEPT) {
+        gchar *problem = NULL;
+        gchar *path = chosen_file(chooser, &problem);
+        if (path && save_layout(app->grid, path, &problem)) {
+            g_free(app->saved_path);
+            app->saved_path = path;
+            if (note_last_saved(path, &problem)) {
+                show_saved(app, path);
+            } else {
+                show_notice(app, "The layout was saved, but the next start won't be on it: %s.", problem);
+                g_free(problem);
+            }
+        } else {
+            show_notice(app, "Could not save the layout: %s. Nothing was saved.", problem);
+            g_free(problem);
+            g_free(path);
+        }
+    }
+
+    gtk_widget_destroy(GTK_WIDGET(chooser));
+}
+
+/* The file chooser for opening has been answered, and goes. With a file
+   chosen, the layout in it takes the place of everything on the grid, and the
+   count of parts binned starts again from none, as it does for the starting
+   layout. If the file can't be used, the grid and the count stay as they are
+   and the notice says why, as does the terminal. */
+static void on_open_response(GtkDialog *chooser, gint response, gpointer user_data)
+{
+    App *app = user_data;
+
+    if (response == GTK_RESPONSE_ACCEPT) {
+        gchar *problem = NULL;
+        gchar *path = chosen_file(chooser, &problem);
+        Grid *grid = path ? new_grid_from(path, &problem) : NULL;
+        if (grid) {
+            replace_grid(app, grid);
+            app->parts.binned = 0;
+            show_count(app);
+        } else {
+            show_notice(app, "Could not open the layout: %s. The grid is unchanged.", problem);
+            g_free(problem);
+        }
+        g_free(path);
+    }
+
+    gtk_widget_destroy(GTK_WIDGET(chooser));
+}
+
+/* Returns a file chooser over the window, not yet shown. Nothing else in the
+   window can be done while it is up. */
+static GtkWidget *new_layout_chooser(GtkWindow *window, const char *title, GtkFileChooserAction action,
+                                     const char *accept)
+{
+    GtkWidget *chooser = gtk_file_chooser_dialog_new(title, window, action, "_Cancel", GTK_RESPONSE_CANCEL, accept,
+                                                     GTK_RESPONSE_ACCEPT, NULL);
+    gtk_window_set_modal(GTK_WINDOW(chooser), TRUE);
+    gtk_window_set_destroy_with_parent(GTK_WINDOW(chooser), TRUE);
+    gtk_dialog_set_default_response(GTK_DIALOG(chooser), GTK_RESPONSE_ACCEPT);
+    return chooser;
+}
+
+/* Opens a chooser on the folder the starting layout is in, where layouts go
+   until one has been saved somewhere. */
+static void show_start_folder(GtkWidget *chooser)
+{
+    gchar *folder = g_path_get_dirname(START_LAYOUT);
+    gboolean there = g_file_test(folder, G_FILE_TEST_IS_DIR);
+    gtk_file_chooser_set_current_folder(GTK_FILE_CHOOSER(chooser), there ? folder : ".");
+    g_free(folder);
+}
+
+/* Puts up a file chooser for where to save the layout, which is saved once a
+   file is chosen there. It opens on the file last saved to or, before any
+   has been, on a new file beside the starting layout. The chooser lets
+   nothing else be done, so the layout saved is the one on the grid now. */
+static void choose_where_to_save(App *app, GtkWindow *window)
+{
+    GtkWidget *chooser = new_layout_chooser(window, SAVE_TITLE, GTK_FILE_CHOOSER_ACTION_SAVE, "_Save");
+    gtk_file_chooser_set_do_overwrite_confirmation(GTK_FILE_CHOOSER(chooser), TRUE);
+
+    if (app->saved_path) {
+        gchar *folder = g_path_get_dirname(app->saved_path);
+        gchar *name = g_filename_display_basename(app->saved_path);
+        gtk_file_chooser_set_current_folder(GTK_FILE_CHOOSER(chooser), folder);
+        gtk_file_chooser_set_current_name(GTK_FILE_CHOOSER(chooser), name);
+        g_free(folder);
+        g_free(name);
+    } else {
+        show_start_folder(chooser);
+        gtk_file_chooser_set_current_name(GTK_FILE_CHOOSER(chooser), SAVED_LAYOUT_NAME);
+    }
+
+    g_signal_connect(chooser, "response", G_CALLBACK(on_save_response), app);
+    gtk_widget_show(chooser);
+}
+
+/* Puts up a file chooser for a layout to open, which is loaded once a file is
+   chosen there. It opens with the file last saved to chosen already, so that
+   accepting it as it comes up loads that file. If that file has gone, it opens
+   on the folder it was in, and before any layout has been saved, on the folder
+   the starting layout is in. */
+static void choose_what_to_open(App *app, GtkWindow *window)
+{
+    GtkWidget *chooser = new_layout_chooser(window, OPEN_TITLE, GTK_FILE_CHOOSER_ACTION_OPEN, "_Open");
+
+    if (app->saved_path)
+        gtk_file_chooser_set_filename(GTK_FILE_CHOOSER(chooser), app->saved_path);
+    else
+        show_start_folder(chooser);
+
+    g_signal_connect(chooser, "response", G_CALLBACK(on_open_response), app);
+    gtk_widget_show(chooser);
+}
+
 /* The notice's only button is the one that closes it. */
 static void on_notice_response(GtkInfoBar *notice, gint response, gpointer user_data)
 {
-    gtk_widget_hide(GTK_WIDGET(notice));
+    hide_notice(user_data);
 }
 
 /* Lays the notice across the bottom of the grid, as tall as its text needs at
@@ -558,7 +864,15 @@ static gboolean on_key_press(GtkWidget *window, GdkEventKey *event, gpointer use
         break;
     case GDK_KEY_r:
     case GDK_KEY_R:
-        reload_start_layout(app);
+        reload_layout(app);
+        break;
+    case GDK_KEY_s:
+    case GDK_KEY_S:
+        choose_where_to_save(app, GTK_WINDOW(window));
+        break;
+    case GDK_KEY_o:
+    case GDK_KEY_O:
+        choose_what_to_open(app, GTK_WINDOW(window));
         break;
     default:
         return GDK_EVENT_PROPAGATE;
@@ -599,10 +913,9 @@ static void on_activate(GtkApplication *gtk_app, gpointer user_data)
     gtk_widget_show(app->notice_label);
 
     app->notice = gtk_info_bar_new();
-    gtk_info_bar_set_message_type(GTK_INFO_BAR(app->notice), GTK_MESSAGE_ERROR);
     gtk_info_bar_set_show_close_button(GTK_INFO_BAR(app->notice), TRUE);
     gtk_container_add(GTK_CONTAINER(gtk_info_bar_get_content_area(GTK_INFO_BAR(app->notice))), app->notice_label);
-    g_signal_connect(app->notice, "response", G_CALLBACK(on_notice_response), NULL);
+    g_signal_connect(app->notice, "response", G_CALLBACK(on_notice_response), app);
     gtk_widget_set_no_show_all(app->notice, TRUE);
 
     GtkWidget *overlay = gtk_overlay_new();
@@ -638,18 +951,37 @@ static void on_activate(GtkApplication *gtk_app, gpointer user_data)
 
     gtk_container_add(GTK_CONTAINER(window), rows);
     gtk_widget_show_all(window);
+
+    if (app->start_problem) {
+        show_notice(app, "Could not load the layout last saved: %s. This is the one in %s instead.",
+                    app->start_problem, START_LAYOUT);
+        g_clear_pointer(&app->start_problem, g_free);
+    }
 }
 
 int main(int argc, char **argv)
 {
-    gchar *problem = NULL;
-    App app = {.grid = new_start_grid(&problem), .steps_since_feed = STEPS_PER_FEED};
+    App app = {.saved_path = last_saved_path(), .steps_since_feed = STEPS_PER_FEED};
     app.parts = (Parts){.items = app.part_room, .room = G_N_ELEMENTS(app.part_room)};
+
+    /* The app starts on the layout last saved. The starting layout is for
+       when none has been, or when that one can't be loaded, which the window
+       then says. */
+    if (app.saved_path)
+        app.grid = new_grid_from(app.saved_path, &app.start_problem);
     if (!app.grid) {
-        g_printerr("Could not load the starting layout: %s.\n", problem);
-        g_printerr("It is read from %s in the directory the app is run in.\n", START_LAYOUT);
-        g_free(problem);
-        return 1;
+        gchar *problem = NULL;
+        app.grid = new_grid_from(START_LAYOUT, &problem);
+        if (!app.grid) {
+            if (app.start_problem)
+                g_printerr("Could not load the layout last saved: %s.\n", app.start_problem);
+            g_printerr("Could not load the starting layout: %s.\n", problem);
+            g_printerr("It is read from %s in the directory the app is run in.\n", START_LAYOUT);
+            g_free(problem);
+            g_free(app.start_problem);
+            g_free(app.saved_path);
+            return 1;
+        }
     }
 
     GtkApplication *gtk_app = gtk_application_new("dev.factory.Sandbox", G_APPLICATION_NON_UNIQUE);
@@ -658,5 +990,7 @@ int main(int argc, char **argv)
 
     g_object_unref(gtk_app);
     grid_free(app.grid);
+    g_free(app.saved_path);
+    g_free(app.start_problem);
     return status;
 }

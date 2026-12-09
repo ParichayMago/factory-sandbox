@@ -6,9 +6,15 @@ the screen shows the hover outline, the belts, pointing the right way, and the
 source and bin exactly where expected, and a notice when a reload fails. Then
 watches the
 parts the source feeds in step along the belts, one setting off every second,
-and the count above the grid go up by one for each the bin takes."""
+and the count above the grid go up by one for each the bin takes. Then saves
+the layout with S, naming the file in the file chooser, and checks the file
+holds the layout and loads back as it was saved, that O opens the file saved
+last, and that a notice in the window says for a moment that a layout has been
+saved, or why a save or an open failed. And
+starts the app again, to check it opens on the layout last saved."""
 
 import collections
+import contextlib
 import os
 import shutil
 import subprocess
@@ -61,6 +67,15 @@ def binned(path, step):
     return len(range(len(path), step + 1, STEPS_PER_FEED))
 
 
+# The titles of the file choosers a layout is saved and opened with. Must match
+# src/main.c.
+SAVE_TITLE = "Save Layout"
+OPEN_TITLE = "Open Layout"
+
+# How long the line that says a layout has been saved stays up, in seconds.
+# Must match src/main.c.
+SAVED_LINE = 4.0
+
 # How much of the grid's bottom the notice is sure to cover, in pixels.
 NOTICE_STRIP = 30
 
@@ -98,6 +113,20 @@ WAYS = {"right": (1, 0), "down": (0, 1), "left": (-1, 0), "up": (0, -1)}
 
 def run(*args):
     return subprocess.run(args, check=True, capture_output=True, text=True, timeout=TIMEOUT).stdout
+
+
+def contents(path):
+    """What a file holds, or None if there is no such file."""
+    try:
+        with open(path) as file:
+            return file.read()
+    except FileNotFoundError:
+        return None
+
+
+def files_in(folder):
+    """Every file in a folder, with when it was last written."""
+    return {entry.name: entry.stat().st_mtime_ns for entry in os.scandir(folder)}
 
 
 def window_geometry(window):
@@ -304,6 +333,44 @@ class Screen:
     def leave_window(self):
         run("xdotool", "mousemove", str(self.outside[0]), str(self.outside[1]))
 
+    def windows(self, title):
+        """The windows on the screen with this title."""
+        found = subprocess.run(
+            ["xdotool", "search", "--onlyvisible", "--name", f"^{title}$"],
+            capture_output=True, text=True, timeout=TIMEOUT,
+        )
+        return found.stdout.split()
+
+    def wait_for_window(self, title, up, what):
+        """Waits until a window with this title is up, or until none is."""
+        return self.wait_until(lambda: self.windows(title), lambda seen: bool(seen) == up, what)
+
+    def open_chooser(self, key, title):
+        """Presses the key for a file chooser, waits for it to come up and
+        puts the pointer on it, where it would be for someone using it."""
+        self.press_key(key)
+        chooser = self.wait_for_window(title, True, f"{key.upper()} should put up a file chooser")[0]
+        x, y, width, height = window_geometry(chooser)
+        screen_width, screen_height = map(int, run("xdotool", "getdisplaygeometry").split())
+        run("xdotool", "mousemove", str(min(max(x + width // 2, 0), screen_width - 1)),
+            str(min(max(y + height // 2, 0), screen_height - 1)))
+
+    def open_save_chooser(self):
+        self.open_chooser("s", SAVE_TITLE)
+
+    def name_file(self, name):
+        """Types a name in place of the one the file chooser has in its name
+        box, and accepts it."""
+        run("xdotool", "key", "ctrl+a")
+        run("xdotool", "type", "--delay", "20", name)
+        run("xdotool", "key", "Return")
+
+    def wait_for_saved(self, path, picture, what):
+        """Waits until the file holds exactly this picture and the file
+        chooser has gone."""
+        self.wait_until(lambda: contents(path), lambda text: text == picture, f"{what}; expected {picture!r}")
+        self.wait_for_window(SAVE_TITLE, False, "the file chooser should go once the layout is saved")
+
     def wait_until(self, read, predicate, what, timeout=TIMEOUT):
         deadline = time.monotonic() + timeout
         while True:
@@ -320,6 +387,36 @@ class Screen:
     def wait_for_foot(self, predicate, what):
         return self.wait_until(self.foot, predicate, what)
 
+    def wait_for_notice(self, others, what):
+        """Waits until a notice is up that reads like none of these, and
+        returns the fingerprint of the foot of the grid with it there. The
+        foot must read the same twice running, so that it is the notice that
+        is seen and not the window half drawn as a file chooser comes off it."""
+
+        def steady_foot():
+            foot = self.foot()
+            return foot if self.foot() == foot else None
+
+        return self.wait_until(steady_foot, lambda foot: foot is not None and foot not in others, what)
+
+    def wait_for_saved_line(self, others, what):
+        """Waits for the line that says a layout has been saved, which reads
+        like none of these, and checks that it stays up for at least half
+        its time and then goes by itself. Returns its fingerprint."""
+        line = self.wait_for_notice(others, what)
+        seen = time.monotonic()
+        while time.monotonic() < seen + SAVED_LINE / 2:
+            if self.foot() != line:
+                sys.exit("FAIL: the line that says a layout has been saved should stay up long enough to read")
+            time.sleep(0.1)
+        self.wait_until(
+            self.foot,
+            lambda foot: foot != line,
+            "the line that says a layout has been saved should go by itself",
+            SAVED_LINE,
+        )
+        return line
+
     def expect(self, expected, what):
         self.wait_for(list(expected), lambda looks: looks == expected, f"{what}; expected {expected}")
 
@@ -334,6 +431,11 @@ class Screen:
         """Which cells on and beside the route show a part, from one
         screenshot."""
         return self.parts_and_count()[0]
+
+    def parts_on(self, cells):
+        """Which of these cells show a part, from one screenshot."""
+        looks = self.looks_now(cells)
+        return sorted(cell for cell in cells if looks[cell].part)
 
     def wait_for_parts(self, cells, what, timeout=TIMEOUT):
         """Waits until there are parts on exactly these cells."""
@@ -378,12 +480,49 @@ class Screen:
             time.sleep(0.1)
 
 
+def private_env(workdir):
+    """The environment the app is run in. The app notes the file a layout was
+    last saved to, and its file chooser keeps its settings and a list of the
+    files saved with it, all under the user's home. Here they go under the
+    working directory instead, so that the test starts with nothing saved and
+    leaves alone what whoever runs it has saved."""
+    return dict(
+        os.environ,
+        GSETTINGS_BACKEND="memory",
+        XDG_DATA_HOME=os.path.join(workdir, "data"),
+        XDG_STATE_HOME=os.path.join(workdir, "state"),
+    )
+
+
+@contextlib.contextmanager
+def running(workdir, complaints_path):
+    """Runs the app in a working directory for as long as the block lasts,
+    giving the app and the screen with its window on it. What the app
+    complains of goes to a file, which is shown if the block fails."""
+    with open(complaints_path, "w") as complaints:
+        app = subprocess.Popen([APP], cwd=workdir, stderr=complaints, env=private_env(workdir))
+    try:
+        window = run("xdotool", "search", "--sync", "--onlyvisible", "--name", "^Factory Sandbox$").split()[0]
+        yield app, Screen(window, workdir)
+        if app.poll() is not None:
+            sys.exit(f"FAIL: app exited with status {app.returncode}")
+    except BaseException:
+        with open(complaints_path) as complaints:
+            sys.stderr.write(complaints.read())
+        raise
+    finally:
+        app.terminate()
+        app.wait(timeout=TIMEOUT)
+
+
 def check_unusable_layouts_are_reported(workdir):
     """Without a usable starting layout the app says what is wrong and exits,
     rather than opening on some other grid."""
 
     def refusal():
-        result = subprocess.run([APP], cwd=workdir, capture_output=True, text=True, timeout=TIMEOUT)
+        result = subprocess.run(
+            [APP], cwd=workdir, capture_output=True, text=True, timeout=TIMEOUT, env=private_env(workdir)
+        )
         if result.returncode == 0:
             sys.exit("FAIL: the app ran without a usable starting layout")
         return result.stderr
@@ -418,13 +557,9 @@ def main():
             with open(layout_path, "w") as layout_file:
                 layout_file.write(text)
 
+        # Nothing has been saved yet, so the app starts on the starting layout.
         complaints_path = os.path.join(workdir, "complaints.txt")
-        with open(complaints_path, "w") as complaints:
-            app = subprocess.Popen([APP], cwd=workdir, stderr=complaints)
-        try:
-            window = run("xdotool", "search", "--sync", "--onlyvisible", "--name", "^Factory Sandbox$").split()[0]
-            screen = Screen(window, workdir)
-
+        with running(workdir, complaints_path) as (app, screen):
             # How the count reads before the bin has taken anything: the first
             # part needs several steps to get there.
             fresh = screen.count()
@@ -1018,15 +1153,302 @@ def main():
                 if screen.count() != none:
                     sys.exit("FAIL: the count should stay as R left it while there are no parts")
 
-            if app.poll() is not None:
-                sys.exit(f"FAIL: app exited with status {app.returncode}")
-        except BaseException:
+            # S saves the layout on the grid to a file named in a file
+            # chooser. Put the starting route back, lay a belt off to one side
+            # of it and another, turned to point down, off to the other.
+            fixture = os.path.join(ROOT, "fixtures", "line.txt")
+            turned_belt = layout[(10, 4)]
+            shutil.copy(fixture, layout_path)
+            screen.press_key("r")
+            screen.click(*first)
+            screen.click(*second)
+            screen.right_click(*second)
+            screen.expect(
+                {**layout, first: belt, second: turned_belt._replace(edge=outline), untouched: plain},
+                "R should put the starting route back, and belts be laid beside it",
+            )
+
+            # The chooser opens beside the starting layout, so a name typed
+            # with no folder is a file there. The file holds a picture of the
+            # kind the starting layout is read from, with no parts in it
+            # though the route is carrying some. The picture goes back in the
+            # middle of the grid when it is loaded, so beyond the belts
+            # furthest out it has the empty row and column that keep
+            # everything where it is: the belts laid by hand are one cell
+            # nearer the right and the bottom of the grid than the left and
+            # the top. The name has an S and an R in it, which are for the
+            # chooser and do nothing to the grid. No name typed here starts as
+            # a file already in the folder does, so the chooser has nothing to
+            # finish the name with as it is typed.
+            folder = os.path.dirname(layout_path)
+            saved_path = os.path.join(folder, "spare.txt")
+            picture = (
+                "................\n"
+                ".>..............\n"
+                "................\n"
+                ".....S>>v.......\n"
+                "........v.......\n"
+                "........>B......\n"
+                "................\n"
+                "................\n"
+                "................\n"
+                "...............v\n"
+            )
+            screen.open_save_chooser()
+            screen.name_file(os.path.basename(saved_path))
+            screen.wait_for_saved(saved_path, picture, "S should save the layout on the grid to the file named")
+
+            # A line where the notice goes says the layout has been saved. It
+            # reads like no notice that something failed, and goes by itself.
+            saved_line = screen.wait_for_saved_line(
+                (clear_foot, missing, malformed), "a line in the window should say the layout has been saved"
+            )
+            screen.wait_for_foot(lambda foot: foot == clear_foot, "the foot of the grid should be clear again")
+            screen.hover(*untouched)
+            saved = {**layout, first: belt, second: turned_belt, untouched: Look(empty, outline, None)}
+            screen.expect(saved, "saving the layout should leave the grid as it is")
+
+            # With a layout saved, R goes back to that rather than to the
+            # starting layout, which has only the route. The loader reads the
+            # file: it loads back with everything on the cell it was saved on.
+            screen.press_key("BackSpace")
+            screen.expect(
+                {first: plain, second: plain, **{cell: plain for cell in ROUTE}},
+                "Backspace should wipe the belts that were saved",
+            )
+            screen.press_key("r")
+            screen.expect(saved, "R should go back to the layout last saved, just as it was when it was saved")
+
+            # A layout that can't be saved where it was asked is reported in
+            # the window, by a notice like the one for a reload that fails but
+            # giving its own reason, and in the terminal. The chooser goes, so
+            # that the notice shows. The grid stays as it is, and the layout
+            # can then be saved, as it is now, with one more belt, under
+            # another name, which says so in place of the notice and leaves the file
+            # saved before as it was. Whoever may write anywhere can't be
+            # refused, so can't see the notice.
+            next_path = os.path.join(folder, "next.txt")
+            reopened = {**saved, untouched: belt._replace(edge=outline)}
+            refused = None
+            screen.click(*untouched)
+            os.chmod(folder, 0o555)
+            try:
+                if not os.access(folder, os.W_OK):
+                    screen.open_save_chooser()
+                    screen.name_file("refused.txt")
+                    screen.wait_for_window(SAVE_TITLE, False, "the file chooser should go when the layout can't be saved")
+                    refused = screen.wait_for_notice(
+                        (clear_foot, missing, malformed, saved_line),
+                        "a layout that can't be saved should put up a notice that says why",
+                    )
+                    with open(complaints_path) as complaints:
+                        said = [line for line in complaints if line.startswith("Could not save the layout")]
+                    if len(said) != 1 or os.path.join(folder, "refused.txt") not in said[0]:
+                        sys.exit(f"FAIL: the app should say why a layout can't be saved; it said {said!r}")
+                    screen.hover(*untouched)
+                    screen.expect(reopened, "a layout that can't be saved should stay on the grid as it is")
+            finally:
+                os.chmod(folder, 0o755)
+            screen.open_save_chooser()
+            screen.name_file(os.path.basename(next_path))
+            one_more = picture.replace(".>..............", ".>>.............")
+            screen.wait_for_saved(
+                next_path, one_more, "a layout refused one file should be saved, as it is now, to the next one named"
+            )
+            screen.wait_for_saved_line(
+                (clear_foot, missing, malformed, refused),
+                "a save that works should say so in place of the notice that one failed",
+            )
+            screen.wait_for_foot(lambda foot: foot == clear_foot, "the foot of the grid should be clear again")
+            if contents(saved_path) != picture:
+                sys.exit("FAIL: saving to another file should leave the file saved before as it was")
+
+            # Escape closes the chooser with nothing saved.
+            files = files_in(folder)
+            screen.open_save_chooser()
+            screen.press_key("Escape")
+            screen.wait_for_window(SAVE_TITLE, False, "Escape should close the file chooser")
+            if files_in(folder) != files:
+                sys.exit("FAIL: closing the file chooser with Escape should write no file")
+            screen.hover(*untouched)
+            screen.expect(reopened, "the grid should be as it was once the file chooser has gone")
+            if screen.foot() != clear_foot:
+                sys.exit("FAIL: closing the file chooser with Escape should put up no notice")
+
+            # O opens a layout from a file in place of the one on the grid.
+            # Its file chooser comes up with the file saved last chosen, so
+            # accepting it as it comes up loads that file. It is not the first
+            # file in the folder, nor the starting layout, which has one belt
+            # fewer. The belts are wiped first, so they are seen to come back,
+            # and by then the bin has taken parts, so the count is seen to
+            # start again as it does for R.
+            wiped_and_more = {**wiped, first: plain, second: plain, untouched: Look(empty, outline, None)}
+            screen.wait_until(screen.count, lambda count: count != none, "the bin should take parts from the route")
+            screen.press_key("BackSpace")
+            screen.expect(wiped_and_more, "Backspace should wipe the belts that were saved")
+            screen.open_chooser("o", OPEN_TITLE)
+            screen.press_key("Return")
+            screen.wait_for_window(OPEN_TITLE, False, "accepting the file the chooser comes up with should close it")
+            screen.wait_until(
+                screen.count, lambda count: count == none, "opening a layout should start the count again", 2 * STEP
+            )
+            screen.hover(*untouched)
+            screen.expect(reopened, "O should come up with the layout saved last, and load it when that is accepted")
+
+            # A file that can't be used is reported like a save that fails: the
+            # chooser goes, a notice in the window says why, as does the
+            # terminal, and the grid stays as it was. The notice's button
+            # closes it.
+            with open(next_path, "w") as spoilt:
+                spoilt.write("S>?\n")
+            screen.open_chooser("o", OPEN_TITLE)
+            screen.press_key("Return")
+            screen.wait_for_window(OPEN_TITLE, False, "the file chooser should go when the layout can't be opened")
+            screen.wait_for_notice(
+                (clear_foot, missing, malformed, saved_line, refused),
+                "a layout that can't be opened should put up a notice that says why",
+            )
             with open(complaints_path) as complaints:
-                sys.stderr.write(complaints.read())
-            raise
-        finally:
-            app.terminate()
-            app.wait(timeout=TIMEOUT)
+                said = [line for line in complaints if line.startswith("Could not open the layout")]
+            if len(said) != 1 or next_path not in said[0] or "row 1, column 3: '?' is not a tile" not in said[0]:
+                sys.exit(f"FAIL: the app should say why a layout can't be opened; it said {said!r}")
+            screen.hover(*untouched)
+            screen.expect(reopened, "a layout that can't be opened should leave the grid as it was")
+            screen.close_notice()
+            screen.hover(*untouched)
+            screen.wait_for_foot(lambda foot: foot == clear_foot, "the notice's button should close it")
+
+            # R reads the file last saved to, which is still spoilt, so it
+            # fails, saying so of that file. A save that works says so in
+            # place of that notice too, and then the foot of the grid is clear.
+            other_path = os.path.join(folder, "other.txt")
+            screen.press_key("r")
+            stale = screen.wait_for_notice(
+                (clear_foot, missing, malformed, saved_line, refused),
+                "R should put up a notice when the layout last saved can't be used",
+            )
+            with open(complaints_path) as complaints:
+                said = complaints.read().splitlines()[-1]
+            if not said.startswith("Could not reload") or next_path not in said:
+                sys.exit(f"FAIL: R should say why the layout last saved can't be used; the app said {said!r}")
+            screen.open_save_chooser()
+            screen.name_file(os.path.basename(other_path))
+            screen.wait_for_saved(other_path, one_more, "S should save the layout while a notice is up")
+            screen.wait_for_saved_line(
+                (clear_foot, missing, malformed, stale),
+                "a save that works should say so in place of the notice that a reload failed",
+            )
+            screen.wait_for_foot(lambda foot: foot == clear_foot, "the foot of the grid should be clear again")
+
+            # Opening a layout takes down a notice that a reload failed: it
+            # was about the grid the layout has replaced. Spoil the file now
+            # last saved to for R to fail on, then mend it for O to open.
+            with open(other_path, "w") as spoilt:
+                spoilt.write("S>?\n")
+            screen.hover(*untouched)
+            screen.press_key("r")
+            screen.wait_for_notice((clear_foot,), "R should put up a notice when the layout last saved can't be used")
+            with open(other_path, "w") as mended:
+                mended.write(one_more)
+            screen.press_key("BackSpace")
+            screen.expect(wiped_and_more, "Backspace should wipe the belts that were saved")
+            screen.open_chooser("o", OPEN_TITLE)
+            screen.press_key("Return")
+            screen.wait_for_window(OPEN_TITLE, False, "accepting the file the chooser comes up with should close it")
+            screen.hover(*untouched)
+            screen.expect(reopened, "O should load the file saved last in place of the grid")
+            screen.wait_for_foot(lambda foot: foot == clear_foot, "opening a layout should take the notice down")
+
+            # Cutting belts in the middle of a run stacks the parts up behind
+            # the break: none of them slips past it. On a long straight
+            # route, turn a belt off the route once parts are on their way,
+            # and they queue up to it, one to a cell, the source holding on to
+            # a part it has just fed in.
+            # R reads the file last saved to as it is now.
+            with open(other_path, "w") as run_file:
+                run_file.write("S>>>>>>>>B\n")
+            screen.press_key("r")
+            run_of_cells = [(col, 5) for col in range(5, 15)]
+            feed, stop = run_of_cells[0], run_of_cells[6]
+
+            def on_the_run():
+                return screen.parts_on(run_of_cells)
+
+            def queued_up_to(end, seen):
+                """Whether the parts on the belts are on the cells up to and
+                including this one, with no gaps, and nowhere else."""
+                belts = [cell for cell in seen if cell != feed]
+                return len(belts) >= 2 and belts == run_of_cells[end + 1 - len(belts):end + 1]
+
+            screen.wait_until(on_the_run, lambda seen: run_of_cells[4] in seen, "parts should set off along the run")
+            screen.right_click(*stop)
+            queue = screen.wait_until(
+                on_the_run, lambda seen: queued_up_to(6, seen), "parts should queue up to a belt turned off the run"
+            )
+
+            # Right-drag along the run over the last two belts of the queue,
+            # which both have parts on them. The belt behind the first of them
+            # has a part on it too, and the belt past the second has none. The
+            # parts all move back along the run, in a queue up to the break.
+            held = [feed] if feed in queue else []
+            moved = sorted(held + run_of_cells[5 - len(queue) + len(held):5])
+            screen.right_drag(run_of_cells[5], stop)
+            screen.wait_until(
+                on_the_run,
+                lambda seen: seen == moved,
+                f"parts on belts cut out of a run should move back behind the break; expected them on {moved}",
+                timeout=STEP,
+            )
+            until = time.monotonic() + 3 * STEP
+            while time.monotonic() < until:
+                seen = on_the_run()
+                if seen != moved:
+                    sys.exit(f"FAIL: parts should wait behind a break in the run, on {moved}; saw them on {seen}")
+                time.sleep(0.1)
+
+            # Lay the belts again and the parts go on past where the break was.
+            screen.drag(run_of_cells[5], stop)
+            screen.wait_until(
+                on_the_run, lambda seen: run_of_cells[8] in seen, "parts should go on once the break is mended"
+            )
+
+        # Started again, the app opens on the layout in the file last saved
+        # to, as the file is now, rather than on the starting layout, and has
+        # nothing to say about it. The pointer is where the last drag left
+        # it, and is moved off the grid.
+        the_run = {feed: layout[SOURCE], run_of_cells[9]: layout[BIN], **{cell: belt for cell in run_of_cells[1:9]}}
+        with running(workdir, complaints_path) as (app, screen):
+            screen.leave_window()
+            screen.expect(
+                {SOURCE: plain, BIN: plain, **{cell: plain for cell in ROUTE}, **the_run},
+                "the app should start on the layout last saved",
+            )
+            screen.wait_for_foot(lambda foot: foot == clear_foot, "starting on the layout last saved needs no notice")
+
+            # R goes back to it, too. The pointer is on the window for the
+            # keys to reach it.
+            screen.hover(*untouched)
+            screen.press_key("BackSpace")
+            screen.expect({cell: plain for cell in run_of_cells[1:9]}, "Backspace should wipe the belts of the run")
+            screen.press_key("r")
+            screen.expect(the_run, "R should go back to the layout last saved before the app was started")
+
+        # If that file can't be used, the app starts on the starting layout
+        # after all, and a notice in the window says why, as does the terminal.
+        os.remove(other_path)
+        with running(workdir, complaints_path) as (app, screen):
+            screen.expect(
+                {**{cell: plain for cell in run_of_cells}, **layout},
+                "the app should start on the starting layout when the layout last saved can't be used",
+            )
+            screen.wait_for_foot(
+                lambda foot: foot not in (clear_foot, missing, malformed),
+                "the app should put up a notice when it can't start on the layout last saved",
+            )
+            with open(complaints_path) as complaints:
+                said = complaints.read()
+            if "Could not load the layout last saved" not in said or other_path not in said:
+                sys.exit(f"FAIL: the app should say why it can't start on the layout last saved; it said {said!r}")
 
     print("window_test: ok")
 

@@ -33,6 +33,10 @@ typedef struct {
 Grid *grid_new(int cols, int rows);
 void grid_free(Grid *grid);
 
+/* Returns a grid of the same size holding the same tiles, or NULL if there is
+   no memory for it. */
+Grid *grid_copy(const Grid *grid);
+
 bool grid_contains(const Grid *grid, int col, int row);
 
 /* Cells outside the grid read as empty. */

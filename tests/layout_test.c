@@ -1,5 +1,6 @@
 #include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "grid.h"
@@ -186,6 +187,176 @@ static void test_layouts_larger_than_the_grid_are_refused(void)
     check_refused("S\nv\nv\nv\nv\nB\n", "the layout is 1 x 6, but the grid is only 7 x 5");
 }
 
+/* Checks the picture of a grid loads back, on an empty grid of the same size,
+   as the very same grid. */
+static void check_picture_loads_back(const Grid *grid)
+{
+    char error[160];
+    char *picture = layout_picture(grid);
+    assert(picture);
+
+    Grid *loaded = grid_new(grid->cols, grid->rows);
+    if (!layout_place(loaded, picture, error, sizeof error)) {
+        fprintf(stderr, "the picture was refused: %s\n%s", error, picture);
+        assert(0);
+    }
+    for (int row = 0; row < grid->rows; row++) {
+        for (int col = 0; col < grid->cols; col++) {
+            char saved = symbol_for(grid_get(grid, col, row));
+            char actual = symbol_for(grid_get(loaded, col, row));
+            if (actual != saved) {
+                fprintf(stderr, "cell (%d, %d) was '%c' but loads back as '%c' from\n%s", col, row, saved, actual,
+                        picture);
+                assert(0);
+            }
+        }
+    }
+    grid_free(loaded);
+    free(picture);
+}
+
+/* Checks what a 7 x 5 grid, given one string per row, is written as, and that
+   the picture loads back as that grid. */
+static void check_picture(const char *const *rows, const char *expected)
+{
+    char error[160];
+    char whole[7 * 5 + 5 + 1] = "";
+    for (int row = 0; row < 5; row++) {
+        strcat(whole, rows[row]);
+        strcat(whole, "\n");
+    }
+    Grid *grid = grid_new(7, 5);
+    assert(layout_place(grid, whole, error, sizeof error));
+
+    char *picture = layout_picture(grid);
+    assert(picture);
+    if (strcmp(picture, expected) != 0) {
+        fprintf(stderr, "the picture is\n%sbut should be\n%s", picture, expected);
+        assert(0);
+    }
+    free(picture);
+
+    check_picture_loads_back(grid);
+    grid_free(grid);
+}
+
+static void test_picture_of_a_loaded_layout_is_the_layout(void)
+{
+    /* The picture in fixtures/line.txt, on a grid the size of the app's. */
+    const char *route = "S>>v.\n"
+                        "...v.\n"
+                        "...>B\n";
+    char error[160];
+    Grid *grid = grid_new(20, 12);
+    assert(layout_place(grid, route, error, sizeof error));
+
+    char *picture = layout_picture(grid);
+    assert(picture && strcmp(picture, route) == 0);
+    free(picture);
+    grid_free(grid);
+}
+
+static void test_picture_has_every_kind_of_tile(void)
+{
+    check_picture((const char *[]){
+        ".......",
+        ".......",
+        "S>v<^B.",
+        ".......",
+        ".......",
+    }, "S>v<^B\n");
+}
+
+static void test_picture_leaves_out_the_empty_cells_around_the_middle(void)
+{
+    check_picture((const char *[]){
+        ".......",
+        "..S>v..",
+        "....B..",
+        ".......",
+        ".......",
+    }, "S>v\n"
+       "..B\n");
+    check_picture((const char *[]){
+        ".......",
+        ".......",
+        "...S...",
+        ".......",
+        ".......",
+    }, "S\n");
+}
+
+static void test_picture_keeps_tiles_where_they_are_off_centre(void)
+{
+    /* Tiles nearer one side take empty columns on the other with them, so
+       that the picture still lands on them. */
+    check_picture((const char *[]){
+        ".......",
+        ".......",
+        ".S>B...",
+        ".......",
+        ".......",
+    }, "S>B.\n");
+    check_picture((const char *[]){
+        ".......",
+        ".......",
+        "....S>B",
+        ".......",
+        ".......",
+    }, "....S>B\n");
+    check_picture((const char *[]){
+        "S......",
+        "v......",
+        "v......",
+        "v......",
+        ">>>>>>B",
+    }, "S......\n"
+       "v......\n"
+       "v......\n"
+       "v......\n"
+       ">>>>>>B\n");
+}
+
+static void test_picture_of_an_empty_grid_is_one_empty_cell(void)
+{
+    check_picture((const char *[]){
+        ".......",
+        ".......",
+        ".......",
+        ".......",
+        ".......",
+    }, ".\n");
+
+    Grid *grid = grid_new(20, 12);
+    char *picture = layout_picture(grid);
+    assert(picture && strcmp(picture, ".\n") == 0);
+    free(picture);
+    check_picture_loads_back(grid);
+    grid_free(grid);
+}
+
+/* On grids with odd and even sides, the least there can be, and the app's
+   size: two tiles on every pair of cells, the second replacing the first where
+   the cells are the same. */
+static void test_picture_loads_back_wherever_the_tiles_are(void)
+{
+    const int sizes[][2] = {{1, 1}, {2, 1}, {1, 2}, {2, 2}, {7, 5}, {6, 4}, {6, 5}, {20, 12}};
+    for (size_t i = 0; i < sizeof sizes / sizeof sizes[0]; i++) {
+        Grid *grid = grid_new(sizes[i][0], sizes[i][1]);
+        int cells = grid->cols * grid->rows;
+        for (int one = 0; one < cells; one++) {
+            for (int other = 0; other < cells; other++) {
+                assert(grid_set(grid, one % grid->cols, one / grid->cols, (Tile){.kind = TILE_SOURCE}));
+                assert(grid_set(grid, other % grid->cols, other / grid->cols, (Tile){TILE_BELT, DIR_UP}));
+                check_picture_loads_back(grid);
+                assert(grid_set(grid, one % grid->cols, one / grid->cols, (Tile){.kind = TILE_EMPTY}));
+                assert(grid_set(grid, other % grid->cols, other / grid->cols, (Tile){.kind = TILE_EMPTY}));
+            }
+        }
+        grid_free(grid);
+    }
+}
+
 int main(void)
 {
     test_route_lands_in_the_middle_with_its_ends_and_directions();
@@ -197,6 +368,12 @@ int main(void)
     test_only_the_covered_cells_change();
     test_malformed_layouts_are_refused();
     test_layouts_larger_than_the_grid_are_refused();
+    test_picture_of_a_loaded_layout_is_the_layout();
+    test_picture_has_every_kind_of_tile();
+    test_picture_leaves_out_the_empty_cells_around_the_middle();
+    test_picture_keeps_tiles_where_they_are_off_centre();
+    test_picture_of_an_empty_grid_is_one_empty_cell();
+    test_picture_loads_back_wherever_the_tiles_are();
     puts("layout_test: ok");
     return 0;
 }
